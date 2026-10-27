@@ -58,6 +58,7 @@ from claude_swap.account_policy import (
     candidate_tiers,
     evaluate_account_policy,
     load_policies,
+    paced_7d_limit,
 )
 from claude_swap.autoswitch_files import (
     STATUS_SCHEMA_VERSION,
@@ -937,6 +938,9 @@ class AutoSwitchEngine:
         # pass everywhere usage windows are read — decisions, cadence, and
         # reset scheduling must all see the same axes.
         self._models = parse_model_names(settings.model)
+        # account → its last seen 7d reset, so poll cadence can follow a
+        # daily7d pace before this tick's usage is read.
+        self._seven_day_resets: dict[str, float] = {}
         # Poll plans written by the collector must key on the same lines/
         # models the engine decides with (CLI overrides included), not on
         # whatever the settings file happens to say.
@@ -1262,6 +1266,9 @@ class AutoSwitchEngine:
         statuses: dict[str, AccountPolicyStatus] = {}
         for num in nums:
             ident = self.switcher.account_identity(num)
+            reset = _seven_day_reset_ts(usage.get(num), self.clock())
+            if reset is not None:
+                self._seven_day_resets[num] = reset
             line = (
                 thresholds[num] if isinstance(thresholds, Mapping) else thresholds
             )
@@ -1434,6 +1441,11 @@ class AutoSwitchEngine:
         weekly = line if weekly_threshold is None else weekly_threshold
         five = entry.max_5h if entry.max_5h is not None else line
         seven = entry.max_7d if entry.max_7d is not None else weekly
+        paced = paced_7d_limit(
+            entry, self._seven_day_resets.get(num), self.clock()
+        )
+        if paced is not None:
+            seven = paced[0]
         # Per-model windows never take max_7d: they keep the weekly line.
         week_lines = [seven, weekly] if self._models else [seven]
         return five, min(week_lines)

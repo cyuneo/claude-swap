@@ -825,6 +825,8 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             "blockedWindow": window.label if state_ == "limit" else None,
             "max5hSource": st.max_5h_source,
             "max7dSource": st.max_7d_source,
+            "perDay7d": policy.daily_7d if policy is not None else None,
+            "paceDay": st.pace_day,
             "resetsAt5h": reset_ts(usage.last_good, "five_hour"),
             "resetsAt7d": reset_ts(usage.last_good, "seven_day"),
             "usageAgeSeconds": (
@@ -848,6 +850,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
                 "schedule": list(policy.schedule), "enabled": None, "usage5h": None, "usage7d": None,
                 "status": "Not managed", "reason": "",
                 "state": "unmanaged", "blockedWindow": None,
+                "perDay7d": policy.daily_7d, "paceDay": None,
                 "max5hSource": "own" if policy.max_5h is not None else "threshold",
                 "max7dSource": (
                     "own" if policy.max_7d is not None
@@ -1008,7 +1011,7 @@ def _policy_command(argv: list[str]) -> None:
         description=(
             "Per-account personal usage limits for `cswap auto`. A personal "
             "limit is your own ceiling on the 5h/7d utilization Claude "
-            "reports — not an Anthropic quota. Only an own --max-5h/--max-7d "
+            "reports — not an Anthropic quota. Only an own --max-5h/--max-7d/--per-day "
             "is a personal limit (left at once, no cooldown or hysteresis); "
             "limits not set follow autoswitch.threshold and are left like "
             "any account over its threshold."
@@ -1019,6 +1022,7 @@ Examples:
   cswap policy set A --max-5h 90 --max-7d 90 --priority 1
   cswap policy set B --max-5h 30 --max-7d 30 --priority 2
   cswap policy set C --max-5h 20 --max-7d 20 --priority 3 --reserve
+  cswap policy set B --max-7d 95 --per-day 13.5   # a lent account: a share of its week per day
   cswap policy set D --schedule 09:00-14:00      # only usable 09:00-14:00
   cswap policy set D --schedule 22:00-02:00,12:00-13:00
   cswap policy set D --schedule default          # usable at any time again
@@ -1054,6 +1058,13 @@ Examples:
     p_set.add_argument(
         "--max-7d", metavar="PCT",
         help="Personal 7d utilization limit, 1-100 ('default' clears it)",
+    )
+    p_set.add_argument(
+        "--per-day", metavar="PCT",
+        help=(
+            "Pace the 7d window: day N of it may reach N x PCT (capped at "
+            "--max-7d; unused days carry over); 'default' clears it"
+        ),
     )
     p_set.add_argument(
         "--priority", metavar="N",
@@ -1093,7 +1104,9 @@ Examples:
         """A limit cell: "30%" for an own limit, "98% (default)" for one
         that follows a switch line."""
         text = pct(row[key])
-        if row[f"{key}Source"] != "own" and row[key] is not None:
+        if key == "max7d" and row.get("paceDay"):
+            text += f" (day {row['paceDay']}/7)"
+        elif row[f"{key}Source"] != "own" and row[key] is not None:
             text += " (default)"
         return text
 
@@ -1156,6 +1169,9 @@ Examples:
             )
             print(f"  5h: {pct(row['usage5h'])} / limit {limit(row, 'max5h')}")
             print(f"  7d: {pct(row['usage7d'])} / limit {limit(row, 'max7d')}")
+            if row.get("perDay7d"):
+                print(f"  Per day: {pct(row['perDay7d'])} of the 7d window "
+                      "(unused days carry over)")
             print(f"  Schedule: {', '.join(row['schedule']) or 'any time'}"
                   f" (local time, now {time.strftime('%H:%M %Z')})")
             print(f"  Priority: {row['priority']}   Reserve: "
@@ -1166,10 +1182,14 @@ Examples:
             print(dimmed(f"  Limits from: {source}"))
         elif action == "set":
             updates: dict = {}
-            for attr, flag in (("max_5h", "--max-5h"), ("max_7d", "--max-7d")):
+            for attr, flag, dest in (
+                ("max_5h", "--max-5h", "max_5h"),
+                ("max_7d", "--max-7d", "max_7d"),
+                ("per_day", "--per-day", "daily_7d"),
+            ):
                 raw = getattr(args, attr)
                 if raw is not None:
-                    updates[attr] = (
+                    updates[dest] = (
                         None if raw.lower() == "default" else parse_limit(raw, flag)
                     )
             if args.priority is not None:
@@ -1186,7 +1206,7 @@ Examples:
                 )
             if not updates:
                 parser.error(
-                    "set needs at least one of --max-5h, --max-7d, --priority, "
+                    "set needs at least one of --max-5h, --max-7d, --per-day, --priority, "
                     "--reserve/--no-reserve, --schedule"
                 )
             num, email, org = switcher.resolve_account(args.account)
@@ -1194,6 +1214,9 @@ Examples:
             parts = [
                 f"5h {pct(policy.max_5h) if policy.max_5h else 'default'}",
                 f"7d {pct(policy.max_7d) if policy.max_7d else 'default'}",
+            ] + (
+                [f"per day {pct(policy.daily_7d)}"] if policy.daily_7d else []
+            ) + [
                 f"priority {policy.priority if policy.priority is not None else 'default'}",
             ] + (["reserve"] if policy.reserve else []) + (
                 [f"schedule {','.join(policy.schedule)}"] if policy.schedule else []

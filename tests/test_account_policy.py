@@ -879,3 +879,96 @@ class TestPolicyListFollowsUpstreamLines:
         assert (rows["1"]["max5h"], rows["1"]["max7d"]) == (85.0, 97.0)
         assert (rows["2"]["max5h"], rows["2"]["max7d"]) == (30.0, 97.0)
         assert not rows["1"]["configured"] and rows["2"]["configured"]
+
+
+# ---------------------------------------------------------------------------
+# daily7d: a lent account may use a share of its week per day
+# ---------------------------------------------------------------------------
+
+DAY = 86400.0
+
+
+def _paced_usage(h5: float, d7: float, reset_ts: float) -> dict:
+    from datetime import datetime, timezone
+
+    reset = datetime.fromtimestamp(reset_ts, tz=timezone.utc).isoformat()
+    return {"five_hour": {"pct": h5}, "seven_day": {"pct": d7, "resets_at": reset}}
+
+
+class TestDailyPace:
+    NOW = 1_800_000_000.0
+
+    def _status(self, d7: float, days_in: float, **kw):
+        # the 7d window started `days_in` days before NOW
+        reset = self.NOW - days_in * DAY + 7 * DAY
+        policy = AccountPolicy("b@x", max_5h=40, **kw)
+        return evaluate_account_policy(
+            policy, _paced_usage(0, d7, reset), 98.0, now=self.NOW
+        )
+
+    def test_day_n_allows_n_shares(self):
+        st = self._status(12, 0.5, max_7d=95, daily_7d=13)
+        assert (st.pace_day, st.max_7d, st.blocked) == (1, 13, False)
+        st = self._status(13, 0.5, max_7d=95, daily_7d=13)
+        assert st.blocked and st.blocked_7d
+        assert st.reason() == "personal 7d limit (day 1 of 7): 13% / 13%"
+        # unused days carry over: on day 3 the limit is 39%
+        st = self._status(30, 2.2, max_7d=95, daily_7d=13)
+        assert (st.pace_day, st.max_7d, st.blocked) == (3, 39, False)
+
+    def test_capped_by_max_7d_and_counts_as_own_limit(self):
+        st = self._status(94, 6.9, max_7d=95, daily_7d=20)
+        assert (st.pace_day, st.max_7d) == (7, 95)
+        st = self._status(1, 0.1, daily_7d=10)  # no max7d of its own
+        assert st.has_own_limit and st.max_7d_source == "own" and st.max_7d == 10
+
+    def test_unknown_reset_falls_back_to_max_7d(self):
+        st = evaluate_account_policy(
+            AccountPolicy("b@x", max_7d=95, daily_7d=13), _u(0, 50), 98.0,
+            now=self.NOW,
+        )
+        assert st.pace_day is None and st.max_7d == 95 and not st.blocked
+
+    def test_engine_leaves_an_account_past_its_daily_share(self, ph):
+        root = ph.switcher.backup_dir
+        set_account_policy(
+            root, "b@example.com", "", max_5h=40.0, max_7d=95.0, daily_7d=10.0
+        )
+        now = ph.clock.now
+        reset = now - 1.5 * DAY + 7 * DAY  # day 2 of the window: limit 20%
+        outcome = ph.tick_with_usage({
+            "1": _u(10),
+            "2": _paced_usage(5, 21, reset),
+            "3": _u(0),
+        })
+        assert outcome is TickOutcome.SWITCHED and ph.active_number() == 1
+        [limit] = _of(ph, PolicyLimitEvent)
+        assert "personal 7d limit (day 2 of 7): 21% / 20%" in limit.human()
+
+    def test_cli_sets_and_clears_per_day(self, temp_home: Path, capsys):
+        from unittest.mock import patch
+
+        from claude_swap import cli
+        from claude_swap.switcher import ClaudeAccountSwitcher
+
+        sw = ClaudeAccountSwitcher()
+        sw._setup_directories()
+        sw._init_sequence_file()
+        data = sw._get_sequence_data()
+        data["accounts"]["1"] = {
+            "email": "d@co.com", "uuid": "u1", "organizationUuid": "",
+            "organizationName": "", "added": "2024-01-01T00:00:00Z",
+        }
+        data["sequence"] = [1]
+        sw._write_json(sw.sequence_file, data)
+        with patch("os.geteuid", return_value=1000, create=True):
+            cli._policy_command(["set", "1", "--max-7d", "95", "--per-day", "13.5"])
+            assert "per day 13.5%" in capsys.readouterr().out
+            assert load_policies(sw.backup_dir).get("d@co.com", "").daily_7d == 13.5
+            cli._policy_command(["list", "--json"])
+            [row] = json.loads(capsys.readouterr().out)["accounts"]
+            assert row["perDay7d"] == 13.5
+            cli._policy_command(["set", "1", "--per-day", "default"])
+            assert load_policies(sw.backup_dir).get("d@co.com", "").daily_7d is None
+            with pytest.raises(SystemExit):
+                cli._policy_command(["set", "1", "--per-day", "0"])

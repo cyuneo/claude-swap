@@ -19,6 +19,12 @@ behavior exactly as it was.
 semantics — held out of automatic selection, still a valid manual target — so
 ``cswap policy enable/disable`` reuses it rather than keeping a second copy.
 
+An optional ``daily7d`` paces the weekly window: on day N of the 7-day window
+(counted from its start, ``resets_at`` minus 7 days) the 7d limit is N times
+that percentage, never above ``max7d``. Days left unused carry over. For an
+account lent by someone else: it may use a share of its week per day, not the
+whole week in one go.
+
 An optional ``schedule`` (e.g. ``["09:00-14:00"]``, local time of the machine
 running ``cswap auto``) restricts an account to those hours: outside them it
 counts as blocked, inside them it is preferred over every other account until
@@ -40,6 +46,7 @@ from pathlib import Path
 
 from claude_swap import oauth
 from claude_swap.exceptions import ConfigError
+from claude_swap.poll_policy import parse_reset_ts
 from claude_swap.settings import _read_raw_for_write, atomic_write_json
 
 POLICY_FILENAME = "account_limits.json"
@@ -76,6 +83,8 @@ class AccountPolicy:
     organization_uuid: str = ""
     max_5h: float | None = None
     max_7d: float | None = None
+    # Share of the 7d window each day of it may add (see the module doc).
+    daily_7d: float | None = None
     priority: int | None = None
     reserve: bool = False
     # "HH:MM-HH:MM" local-time windows; empty = usable at any time.
@@ -218,6 +227,7 @@ def parse_priority(raw: str) -> int:
 _FIELDS = {
     "max5h": ("max_5h", _lenient_limit),
     "max7d": ("max_7d", _lenient_limit),
+    "daily7d": ("daily_7d", _lenient_limit),
     "priority": ("priority", _lenient_priority),
 }
 
@@ -303,6 +313,7 @@ def set_account_policy(
     *,
     max_5h: float | None | object = _UNSET,
     max_7d: float | None | object = _UNSET,
+    daily_7d: float | None | object = _UNSET,
     priority: int | None | object = _UNSET,
     reserve: bool | object = _UNSET,
     schedule: tuple[str, ...] | None | object = _UNSET,
@@ -323,7 +334,8 @@ def set_account_policy(
     entry["email"] = email
     entry["organizationUuid"] = organization_uuid
     for json_key, value in (
-        ("max5h", max_5h), ("max7d", max_7d), ("priority", priority),
+        ("max5h", max_5h), ("max7d", max_7d), ("daily7d", daily_7d),
+        ("priority", priority),
         ("reserve", reserve), ("schedule", schedule),
     ):
         if value is _UNSET:
@@ -411,6 +423,9 @@ class AccountPolicyStatus:
     off_schedule: bool = False  # has a schedule and now is outside it
     max_5h_source: str = "threshold"
     max_7d_source: str = "threshold"
+    # With a daily7d pace: which day of the 7d window it is (1-7), so
+    # ``max_7d`` is that day's limit. None = no pace in effect.
+    pace_day: int | None = None
 
     @property
     def has_own_limit(self) -> bool:
@@ -453,7 +468,15 @@ class AccountPolicyStatus:
         w = self.blocking_window()
         if w is not None:
             if w.own:
-                return f"personal {w.label} limit: {w.pct:.10g}% / {w.limit:.10g}%"
+                day = (
+                    f" (day {self.pace_day} of 7)"
+                    if w.label == "7d" and self.pace_day is not None
+                    else ""
+                )
+                return (
+                    f"personal {w.label} limit{day}: "
+                    f"{w.pct:.10g}% / {w.limit:.10g}%"
+                )
             return f"threshold {w.label}: {w.pct:.10g}% / {w.limit:.10g}%"
         if self.off_schedule:
             return f"outside its schedule ({', '.join(self.schedule)})"
@@ -464,6 +487,31 @@ class AccountPolicyStatus:
         return ", ".join(
             f"{w.label} {w.pct:.10g}% / {w.limit:.10g}%" for w in self.windows
         )
+
+
+def paced_7d_limit(
+    policy: AccountPolicy | None,
+    resets_at: str | float | None,
+    now: float | None,
+) -> tuple[float, int] | None:
+    """``(limit, day)`` for an account with a ``daily7d`` pace: on day N
+    (1-7) of its 7d window the limit is N × daily7d, capped at max7d. None
+    when there is no pace, or the window's reset time or ``now`` is unknown
+    (the plain max7d then applies)."""
+    if policy is None or policy.daily_7d is None or now is None:
+        return None
+    reset = (
+        resets_at if isinstance(resets_at, (int, float))
+        else parse_reset_ts(resets_at)
+    )
+    if reset is None:
+        return None
+    elapsed = now - (reset - 7 * 86400)
+    day = min(7, max(1, int(elapsed // 86400) + 1))
+    limit = policy.daily_7d * day
+    if policy.max_7d is not None:
+        limit = min(limit, policy.max_7d)
+    return min(limit, LIMIT_MAX), day
 
 
 def evaluate_account_policy(
@@ -482,7 +530,8 @@ def evaluate_account_policy(
     window (``lines.window_line``): ``threshold`` for 5h, and
     ``weekly_threshold`` — when one is configured, else ``threshold`` — for 7d
     and the scoped per-model windows (``autoswitch.model``), which never take
-    ``max_7d``. ``now`` (epoch seconds, read as local time) is checked against
+    ``max_7d``. A ``daily7d`` pace lowers the 7d limit to that day's share
+    (``paced_7d_limit``). ``now`` (epoch seconds, read as local time) is checked against
     the policy's schedule; ``None`` skips the schedule check.
     """
     schedule = policy.schedule if policy else ()
@@ -494,13 +543,20 @@ def evaluate_account_policy(
     own_7d = policy is not None and policy.max_7d is not None
     max_5h = policy.max_5h if own_5h else threshold
     max_7d = policy.max_7d if own_7d else weekly
+    windows_in = oauth.relevant_windows(
+        usage if isinstance(usage, dict) else None, models
+    )
+    paced = paced_7d_limit(
+        policy, next((r for lb, _, r in windows_in if lb == "7d"), None), now
+    )
+    if paced is not None:
+        own_7d = True
+        max_7d = paced[0]
     limits = {"5h": max_5h, "7d": max_7d}
     own = {"5h": own_5h, "7d": own_7d}
     windows = tuple(
         PolicyWindow(label, pct, limits.get(label, weekly), own.get(label, False))
-        for label, pct, _ in oauth.relevant_windows(
-            usage if isinstance(usage, dict) else None, models
-        )
+        for label, pct, _ in windows_in
     )
     return AccountPolicyStatus(
         configured=policy is not None,
@@ -521,6 +577,7 @@ def evaluate_account_policy(
             else "threshold" if weekly_threshold is None
             else "weekly"
         ),
+        pace_day=paced[1] if paced is not None else None,
     )
 
 
