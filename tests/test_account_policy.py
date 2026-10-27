@@ -967,7 +967,7 @@ class TestDailyPace:
             assert load_policies(sw.backup_dir).get("d@co.com", "").daily_7d == 13.5
             cli._policy_command(["list", "--json"])
             [row] = json.loads(capsys.readouterr().out)["accounts"]
-            assert row["perDay7d"] == 13.5
+            assert (row["perDay7d"], row["max7dCap"]) == (13.5, 95.0)
             cli._policy_command(["set", "1", "--per-day", "default"])
             assert load_policies(sw.backup_dir).get("d@co.com", "").daily_7d is None
             with pytest.raises(SystemExit):

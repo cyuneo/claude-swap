@@ -826,6 +826,8 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             "max5hSource": st.max_5h_source,
             "max7dSource": st.max_7d_source,
             "perDay7d": policy.daily_7d if policy is not None else None,
+            # The own --max-7d itself; max7d is today's limit under --per-day.
+            "max7dCap": policy.max_7d if policy is not None else None,
             "paceDay": st.pace_day,
             "resetsAt5h": reset_ts(usage.last_good, "five_hour"),
             "resetsAt7d": reset_ts(usage.last_good, "seven_day"),
@@ -851,6 +853,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
                 "status": "Not managed", "reason": "",
                 "state": "unmanaged", "blockedWindow": None,
                 "perDay7d": policy.daily_7d, "paceDay": None,
+                "max7dCap": policy.max_7d,
                 "max5hSource": "own" if policy.max_5h is not None else "threshold",
                 "max7dSource": (
                     "own" if policy.max_7d is not None
