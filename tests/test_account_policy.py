@@ -293,6 +293,9 @@ class TestEnginePolicy:
         text = report.human()
         assert "No account is available under your personal usage policy." in text
         assert "reserve, policy limit reached" in text
+        # cswap-hooks/guard.py stops Claude Code on exactly this pair
+        rec = ph.engine._tick_record
+        assert (rec["trigger"], rec["reason"]) == ("policy-limit", "policy-exhausted")
         assert ph.engine._next_delay(TickOutcome.BLOCKED) \
             <= ph.settings.interval_seconds * 1.1
 
