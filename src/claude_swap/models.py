@@ -20,11 +20,11 @@ if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
 
 
-#: Alias validation: letters/digits/-/_/., non-empty, not purely digits (so an
+#: Alias validation: letters (any script, e.g. 副账号)/digits/-/_/., non-empty, not purely digits (so an
 #: alias can never collide with a slot number in _resolve_account_identifier),
 #: and not leading with '-' (argparse would treat it as an option, making the
 #: alias impossible to pass back into any command once set).
-_ALIAS_RE = re.compile(r"^[a-z0-9_.-]+$")
+_ALIAS_RE = re.compile(r"^[\w.-]+$")
 
 
 def normalize_alias(name: str) -> str:

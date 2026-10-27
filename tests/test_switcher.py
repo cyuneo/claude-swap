@@ -311,11 +311,11 @@ class TestAliasValidation:
     """Test alias format validation (models.normalize_alias)."""
 
     def test_valid_aliases(self, temp_home: Path):
-        for alias in ["dev", "work-1", "client_a", "team.b", "DEV"]:
+        for alias in ["dev", "work-1", "client_a", "team.b", "DEV", "副账号"]:
             normalize_alias(alias)  # must not raise
 
     def test_invalid_aliases(self, temp_home: Path):
-        for alias in ["123", "dev@work", "dev work", "", "dev/work", "-dev"]:
+        for alias in ["123", "dev@work", "dev work", "", "dev/work", "-dev", "副 账号"]:
             with pytest.raises(ValueError):
                 normalize_alias(alias)
 
