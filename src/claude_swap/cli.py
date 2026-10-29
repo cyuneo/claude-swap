@@ -63,6 +63,7 @@ _SUBCOMMAND_FLAGS = {
     "export": "--export",
     "import": "--import",
     "import-usage": "--import-usage",
+    "observe-usage": "--observe-usage",
     "purge": "--purge",
     "upgrade": "--upgrade",
     "update": "--upgrade",
@@ -1910,6 +1911,7 @@ Commands:
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
+  %(prog)s observe-usage <path>       adopt a setup-token's usage from the status line
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app
@@ -2129,6 +2131,11 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         help=argparse.SUPPRESS,
     )
     group.add_argument(
+        "--observe-usage",
+        metavar="PATH",
+        help=argparse.SUPPRESS,
+    )
+    group.add_argument(
         "--tui",
         action="store_true",
         help=argparse.SUPPRESS,
@@ -2179,6 +2186,7 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
         or args.export is not None
         or args.import_ is not None
         or args.import_usage is not None
+        or args.observe_usage is not None
         or args.add_token is not None
     ):
         parser.error("no command given — try '%(prog)s help'" % {"prog": _prog_name()})
@@ -2329,6 +2337,10 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
             from claude_swap.transfer import import_usage
 
             import_usage(switcher, args.import_usage, hold_s=args.hold)
+        elif args.observe_usage is not None:
+            from claude_swap.transfer import observe_usage
+
+            observe_usage(switcher, args.observe_usage)
         elif args.tui:
             from claude_swap.tui import run as tui_run
 
@@ -2372,10 +2384,13 @@ The original flag spellings (%(prog)s --switch, %(prog)s --list, ...) keep worki
     # don't immediately recreate <backup_root>/cache/update_check.json inside
     # the directory we just deleted. Skipped after --upgrade as a safety guard
     # in case the dispatch is later refactored to fall through. Skipped when
-    # `updates.check` is false, so no request goes to PyPI at all.
+    # `updates.check` is false, so no request goes to PyPI at all. Skipped
+    # after observe-usage: a status-line hook runs it often and logs its
+    # stderr, one line per reading.
     if (
         not args.purge
         and not args.upgrade
+        and not args.observe_usage
         and not args.json
         and load_update_settings(paths.get_backup_root()).check
     ):

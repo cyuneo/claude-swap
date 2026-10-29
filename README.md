@@ -319,6 +319,8 @@ Machines that hold the same accounts can end up spending one usage-endpoint budg
 cswap list --json | ssh laptop cswap import-usage - --hold 600
 ```
 
+Accounts added with `add-token` cannot read the usage endpoint at all; `cswap observe-usage -` adopts the 5h/7d numbers Claude Code shows its status line for the active setup-token account, so a status-line hook can keep them current.
+
 <details>
 <summary>How it works — matching, holds & when a hold ends</summary>
 

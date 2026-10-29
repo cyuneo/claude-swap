@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import math
 import sys
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,12 +27,47 @@ from claude_swap.json_output import SCHEMA_VERSION as JSON_SCHEMA_VERSION
 from claude_swap.json_output import usage_from_json
 from claude_swap.models import Platform, get_timestamp, normalize_alias
 from claude_swap.oauth import credential_fingerprint
+from claude_swap.poll_policy import parse_reset_ts
 
 if TYPE_CHECKING:
     from claude_swap.switcher import ClaudeAccountSwitcher
 
 
 FORMAT_VERSION = 1
+
+# observe-usage: the status-line hand-over from Claude Code (see
+# observe_usage). Its own document, not list --json, so its own version.
+OBSERVE_SCHEMA_VERSION = 1
+# Readings whose request is older than this are refused: the numbers are as
+# of when the headers arrived, about when the request started. The hook dates
+# a reading by the newest finished request and resends an unchanged one every
+# two minutes, so in an active session a reading is a few minutes old at most.
+OBSERVE_MAX_AGE_S = 600.0
+# Claude Code takes its rate-limit numbers from response headers: a request
+# sent before a switch keeps the previous account's token and numbers
+# however late it lands, and a switch does not reset the numbers Claude Code
+# holds (verified in Claude Code 2.1.311). So a reading is attributed by
+# when its request was sent, and only one sent this long after the switch
+# counts. The margin bounds requests other agents of the same session
+# (subagents, background agents) sent before the switch: they are not in
+# the main transcript, and their headers are applied only when their stream
+# ends, possibly after the request dated here. A refusal costs little, since
+# readings keep arriving.
+OBSERVE_SWITCH_MARGIN_S = 120.0
+# Timestamps may run this far ahead of the clock (a hook on another clock
+# source); further out they are malformed, e.g. milliseconds, not seconds.
+OBSERVE_CLOCK_SKEW_S = 60.0
+# A 7-day window resets within 7 days; a reset further out is not a reading.
+OBSERVE_MAX_RESET_AHEAD_S = 8 * 86400.0
+# Hold collectors off the slot while readings keep arriving (see adopt).
+OBSERVE_HOLD_S = 900.0
+# How close a reading's window reset may be to another slot's to count as that
+# slot's window. Resets come rounded (7d to the hour, 5h to ten minutes) plus
+# the moment they were read, so the same window agrees to within a second and
+# different accounts' 7d windows rarely share the hour.
+OBSERVE_SAME_RESET_S = 300.0
+# Placeholder addresses add-token gives setup-tokens and API keys.
+_TOKEN_EMAIL_SUFFIX = "@token.local"
 
 _PLATFORM_TAG = {
     Platform.MACOS: "macos",
@@ -744,3 +781,237 @@ def import_usage(
             f"; fetching held for up to {hold_s:.0f}s" if hold_s > 0 else "; holds lifted"
         )
     _eprint(summary)
+
+
+def _finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and math.isfinite(value)
+    )
+
+
+def _observed_window(window: object, label: str, now: float) -> dict | None:
+    """One status-line window as a ``usage`` JSON window, None once it reset."""
+    if not isinstance(window, dict):
+        raise TransferError(f"{label} must be an object")
+    pct = window.get("pct")
+    if not _finite_number(pct) or pct < 0:
+        raise TransferError(f"{label}.pct must be a number from 0 to 100")
+    # At the limit Claude Code can report a little over 100 (e.g. 100.4).
+    pct = min(pct, 100)
+    resets_at = window.get("resetsAt")
+    if not _finite_number(resets_at):
+        raise TransferError(f"{label}.resetsAt must be epoch seconds")
+    if resets_at > now + OBSERVE_MAX_RESET_AHEAD_S:
+        raise TransferError(f"{label}.resetsAt is too far in the future")
+    if resets_at <= now:
+        return None
+    iso = datetime.fromtimestamp(resets_at, timezone.utc).isoformat()
+    return {"pct": pct, "resetsAt": iso}
+
+
+def _same_window_as(
+    switcher: ClaudeAccountSwitcher, num: str, windows: dict, now: float
+) -> str | None:
+    """Another slot whose stored reading has the window this reading shows.
+
+    A window's reset time belongs to one account, so a reading whose 7d reset
+    matches another slot's (its 5h reset when it has no 7d window: 5h resets
+    are coarser and agree across accounts more often) is that slot's numbers,
+    still in a session's rate-limit state after a switch, whatever the
+    timing said. A slot with no stored reading cannot be told apart.
+    """
+    key, stored_key = (
+        ("sevenDay", "seven_day") if "sevenDay" in windows else ("fiveHour", "five_hour")
+    )
+    seen = parse_reset_ts(windows[key]["resetsAt"])
+    if seen is None:
+        return None
+    for other, row in switcher._usage_store._read_rows().items():
+        last_good = row.get("lastGood") if isinstance(row, dict) else None
+        if other == num or not isinstance(last_good, dict):
+            continue
+        window = last_good.get(stored_key)
+        reset = parse_reset_ts(window.get("resets_at")) if isinstance(window, dict) else None
+        if reset is not None and reset > now and abs(reset - seen) <= OBSERVE_SAME_RESET_S:
+            return other
+    return None
+
+
+def _last_switch_at(switcher: ClaudeAccountSwitcher) -> float | None:
+    """When cswap last switched accounts, as the newest of what a switch leaves.
+
+    The switch history and the engine's ``lastSwitchAt`` are written only
+    after the switch lock is released, seconds after the live login changed,
+    so the files the switch rewrites under the lock count too: the live
+    credentials file (absent with Keychain storage; its contents are never
+    read) and ``sequence.json``. Both are also rewritten for other reasons
+    (Claude Code's own token refresh, slot edits), which only makes the
+    guard stricter.
+    """
+    from claude_swap.autoswitch import STATE_FILENAME
+    from claude_swap.autoswitch_files import read_history
+    from claude_swap.paths import get_credentials_path
+
+    root = switcher.backup_dir
+    times: list[float] = []
+    for path in (get_credentials_path(), switcher.sequence_file):
+        try:
+            times.append(path.stat().st_mtime)
+        except OSError:
+            pass
+    history = read_history(root, limit=1)
+    if history and _finite_number(history[0].get("at")):
+        times.append(float(history[0]["at"]))
+    try:
+        state = json.loads((root / STATE_FILENAME).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+        state = None
+    if isinstance(state, dict) and _finite_number(state.get("lastSwitchAt")):
+        times.append(float(state["lastSwitchAt"]))
+    return max(times) if times else None
+
+
+def observe_usage(switcher: ClaudeAccountSwitcher, source: str) -> None:
+    """Adopt the 5h/7d usage Claude Code's status line saw for the active slot.
+
+    A setup-token (``add-token``) cannot read the usage endpoint, but Claude
+    Code gets the same numbers from response headers and passes them to its
+    status line; a status-line hook hands them here. The document carries no
+    identity, so the reading is attributed to the live login's slot, and only
+    when the session uses the live login (not a token from an environment
+    variable, ``tokenFromEnv``), that slot is a setup-token, and the request
+    behind the reading is recent and was sent late enough after cswap's last
+    switch (``OBSERVE_SWITCH_MARGIN_S``) to have been made with this slot's
+    token. The reading is dated by that request (``requestedAt``). Timing
+    cannot see every request in a session (an interrupted reply, background
+    agents retrying on the old token), so a reading whose window reset is
+    another slot's is refused too (``_same_window_as``). Other
+    slots fetch the endpoint themselves, and a possibly misattributed reading
+    must not replace that.
+
+    Refusals are not errors: one line on stderr says why and nothing is
+    written. An adopted reading holds collectors off the slot
+    (``OBSERVE_HOLD_S``), so they stop asking the endpoint while readings
+    keep arriving.
+
+    Args:
+        switcher: Initialized ClaudeAccountSwitcher.
+        source: File path, or "-" for stdin.
+
+    Raises:
+        TransferError: malformed document or unsupported schema version.
+    """
+    if source == "-":
+        text = sys.stdin.read()
+    else:
+        in_path = Path(source).expanduser()
+        if not in_path.exists():
+            raise TransferError(f"observation file not found: {in_path}")
+        text = in_path.read_text(encoding="utf-8")
+
+    document = _parse_payload(text, "usage observation")
+    version = document.get("schemaVersion")
+    if version != OBSERVE_SCHEMA_VERSION:
+        raise TransferError(
+            f"unsupported usage observation schemaVersion: {version!r} "
+            f"(expected {OBSERVE_SCHEMA_VERSION})"
+        )
+    # Validate the whole document before deciding anything, so a malformed
+    # one fails the same way whichever slot is active.
+    now = time.time()
+    observed_at = document.get("observedAt")
+    if not _finite_number(observed_at):
+        raise TransferError("observedAt must be epoch seconds")
+    if observed_at > now + OBSERVE_CLOCK_SKEW_S:
+        raise TransferError("observedAt is in the future (not epoch seconds?)")
+    latest = max(now, observed_at) + OBSERVE_CLOCK_SKEW_S
+    responded_at = document.get("respondedAt")
+    requested_at = document.get("requestedAt")
+    for key, value in (("respondedAt", responded_at), ("requestedAt", requested_at)):
+        if value is None:
+            continue
+        if not _finite_number(value):
+            raise TransferError(f"{key} must be epoch seconds or null")
+        if value > latest:
+            raise TransferError(f"{key} is in the future (not epoch seconds?)")
+    if (
+        requested_at is not None
+        and responded_at is not None
+        and requested_at > responded_at + 1
+    ):
+        raise TransferError("requestedAt is after respondedAt")
+    token_from_env = document.get("tokenFromEnv", False)
+    if not isinstance(token_from_env, bool):
+        raise TransferError("tokenFromEnv must be true or false")
+    if "fiveHour" not in document and "sevenDay" not in document:
+        raise TransferError("usage observation has neither fiveHour nor sevenDay")
+
+    windows: dict = {}
+    for key in ("fiveHour", "sevenDay"):
+        if key in document:
+            window = _observed_window(document[key], key, now)
+            if window is not None:
+                windows[key] = window
+    usage: dict = {}
+    if windows:
+        try:
+            usage = usage_from_json(windows)
+        except ValueError as exc:
+            raise TransferError(f"usage observation: {exc}")
+
+    if token_from_env:
+        _eprint(
+            "Refused: the session takes its login from an environment "
+            "variable, not necessarily the active slot's"
+        )
+        return
+    num = switcher.current_account_number()
+    if num is None:
+        _eprint("Refused: no active cswap account")
+        return
+    record = (switcher._get_sequence_data() or {}).get("accounts", {}).get(num, {})
+    email = record.get("email", "")
+    if switcher.account_kind_for(num) != "oauth" or not email.endswith(
+        _TOKEN_EMAIL_SUFFIX
+    ):
+        _eprint(f"Refused: slot {num} is not a setup-token account")
+        return
+    if not windows:
+        _eprint(f"Refused: every window in the reading for slot {num} has reset")
+        return
+    if requested_at is None:
+        _eprint(f"Refused: no request time to date the reading for slot {num}")
+        return
+    if now - requested_at > OBSERVE_MAX_AGE_S:
+        _eprint(
+            f"Refused: the reading for slot {num} is "
+            f"{now - requested_at:.0f}s old (limit {OBSERVE_MAX_AGE_S:.0f}s)"
+        )
+        return
+    switched_at = _last_switch_at(switcher)
+    if switched_at is not None and requested_at <= switched_at + OBSERVE_SWITCH_MARGIN_S:
+        _eprint(
+            f"Refused: the request behind the reading for slot {num} was not "
+            f"sent at least {OBSERVE_SWITCH_MARGIN_S:.0f}s after the last switch"
+        )
+        return
+    other = _same_window_as(switcher, num, windows, now)
+    if other is not None:
+        _eprint(
+            f"Refused: the reading for slot {num} shows slot {other}'s usage "
+            "window (the session has not had a reply on this slot's login yet)"
+        )
+        return
+
+    org_uuid = record.get("organizationUuid") or ""
+    adopted = switcher._usage_store.adopt(
+        {num: (usage, max(0.0, now - requested_at))},
+        {num: (email, org_uuid)},
+        hold_s=OBSERVE_HOLD_S,
+    )
+    if num in adopted:
+        _eprint(f"Adopted usage for slot {num}")
+    else:
+        _eprint(f"Kept slot {num}'s own reading: it is newer")
