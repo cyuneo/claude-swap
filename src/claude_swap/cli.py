@@ -715,6 +715,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
     from claude_swap.autoswitch import (
         STATE_FILENAME,
         _headroom_by_account,
+        effective_policy_table,
         escape_candidate,
     )
     from claude_swap.autoswitch_files import (
@@ -761,12 +762,52 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             return None
         return parse_reset_ts(window.get("resets_at"))
 
+    service = read_status(root)
+    if service is not None:
+        service.pop("stale", None)
+        interval = (service.get("settings") or {}).get("intervalSeconds")
+        if not isinstance(interval, (int, float)):
+            interval = settings.interval_seconds
+        last_tick = service.get("lastTickAt")
+        service["stale"] = (
+            not isinstance(last_tick, (int, float))
+            or now - last_tick > max(3 * interval, 180.0)
+        )
+    # The mode the running engine uses: a one-run `cswap auto --reserve-mode`
+    # overrides settings.json there, and this view must name the same
+    # reserve the engine does.
+    reserve_mode = settings.reserve_mode
+    if service is not None and not service["stale"]:
+        running = (service.get("settings") or {}).get("reserveMode")
+        if running in ("manual", "latest-reset"):
+            reserve_mode = running
+
     snapshot = switcher.accounts_snapshot(fetch=set())
+    # The reserve flags as the engine reads them (reserveMode latest-reset:
+    # the one account whose 7d window resets last); `table` keeps the
+    # stored ones for reserveSet.
+    effective, _ = effective_policy_table(
+        reserve_mode,
+        table,
+        [
+            (
+                acc.number,
+                (acc.email, acc.org_uuid or ""),
+                acc.usage.last_good,
+                acc.usage.age_s,
+            )
+            for acc in snapshot.accounts
+            if acc.switchable and not acc.disabled and acc.number not in quarantine
+        ],
+        state,
+        now,
+    )
     rows: list[dict] = []
     statuses: dict = {}
     seen = set()
     for acc in snapshot.accounts:
-        policy = table.get(acc.email, acc.org_uuid)
+        stored = table.get(acc.email, acc.org_uuid)
+        policy = effective.get(acc.email, acc.org_uuid)
         seen.add((acc.email, acc.org_uuid or ""))
         # Unset limits fall back to the lines the engine uses for this
         # account: its `cswap threshold` override (else autoswitch.threshold)
@@ -811,11 +852,13 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             "name": acc.alias or acc.email,
             "email": acc.email,
             "active": acc.is_active,
-            "configured": st.configured,
+            "configured": stored is not None,
             "max5h": st.max_5h,
             "max7d": st.max_7d,
             "priority": st.priority,
+            # Effective (reserveMode); reserveSet is the account's own flag.
             "reserve": st.reserve,
+            "reserveSet": bool(stored and stored.reserve),
             "schedule": list(st.schedule),
             "enabled": not acc.disabled,
             "usage5h": st.pct("5h"),
@@ -849,7 +892,11 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
                 "number": None, "name": policy.email, "email": policy.email,
                 "active": False, "configured": True,
                 "max5h": policy.max_5h, "max7d": policy.max_7d,
-                "priority": policy.priority, "reserve": policy.reserve,
+                "priority": policy.priority,
+                "reserve": (
+                    policy.reserve and reserve_mode == "manual"
+                ),
+                "reserveSet": policy.reserve,
                 "schedule": list(policy.schedule), "enabled": None, "usage5h": None, "usage7d": None,
                 "status": "Not managed", "reason": "",
                 "state": "unmanaged", "blockedWindow": None,
@@ -966,17 +1013,6 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         history, active_number, settings.manual_hold_seconds, now
     )
 
-    service = read_status(root)
-    if service is not None:
-        service.pop("stale", None)
-        interval = (service.get("settings") or {}).get("intervalSeconds")
-        if not isinstance(interval, (int, float)):
-            interval = settings.interval_seconds
-        last_tick = service.get("lastTickAt")
-        service["stale"] = (
-            not isinstance(last_tick, (int, float))
-            or now - last_tick > max(3 * interval, 180.0)
-        )
     try:
         settings_mtime = settings_path(root).stat().st_mtime
     except OSError:
@@ -989,6 +1025,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         "cooldownSeconds": settings.cooldown_seconds,
         "hysteresisPct": settings.hysteresis_pct,
         "strategy": settings.strategy,
+        "reserveMode": reserve_mode,
         "pausedUntil": paused_until if pause_active(paused_until, now) else None,
         "settingsMtime": settings_mtime,
         "lastSwitch": last_switch,
@@ -1026,6 +1063,7 @@ Examples:
   cswap policy set A --max-5h 90 --max-7d 90 --priority 1
   cswap policy set B --max-5h 30 --max-7d 30 --priority 2
   cswap policy set C --max-5h 20 --max-7d 20 --priority 3 --reserve
+  cswap config set autoswitch.reserveMode latest-reset   # reserve = the account whose 7d resets last
   cswap policy set B --max-7d 95 --per-day 13.5   # a lent account: a share of its week per day
   cswap policy set D --schedule 09:00-14:00      # only usable 09:00-14:00
   cswap policy set D --schedule 22:00-02:00,12:00-13:00
@@ -1076,7 +1114,10 @@ Examples:
     )
     p_set.add_argument(
         "--reserve", action=argparse.BooleanOptionalAction, default=None,
-        help="Reserve accounts are used only when no normal account qualifies",
+        help=(
+            "Reserve accounts are used only when no normal account qualifies "
+            "(ignored, but kept, while autoswitch.reserveMode is latest-reset)"
+        ),
     )
     p_set.add_argument(
         "--schedule", metavar="HH:MM-HH:MM[,...]",
@@ -1100,6 +1141,7 @@ Examples:
         remove_account_policy,
         set_account_policy,
     )
+    from claude_swap.settings import load_settings
 
     def pct(value) -> str:
         return "-" if value is None else f"{value:.10g}%"
@@ -1162,6 +1204,12 @@ Examples:
                 "Usage is the last stored reading. Schedules use this "
                 f"machine's local time (now {time.strftime('%H:%M %Z')})."
             ))
+            if load_settings(root).reserve_mode == "latest-reset":
+                print(dimmed(
+                    "Reserve by reset time (autoswitch.reserveMode "
+                    "latest-reset): the account whose 7d window resets last; "
+                    "per-account --reserve flags are kept but ignored."
+                ))
         elif action == "show":
             num, email, org = switcher.resolve_account(args.account)
             row = next(r for r in _policy_rows(switcher) if r["number"] == num)
@@ -1178,9 +1226,17 @@ Examples:
                       "(unused days carry over)")
             print(f"  Schedule: {', '.join(row['schedule']) or 'any time'}"
                   f" (local time, now {time.strftime('%H:%M %Z')})")
-            print(f"  Priority: {row['priority']}   Reserve: "
-                  f"{'Yes' if row['reserve'] else 'No'}   Enabled: "
-                  f"{'Yes' if row['enabled'] else 'No'}")
+            by_reset = load_settings(root).reserve_mode == "latest-reset"
+            reserve = "Yes" if row["reserve"] else "No"
+            if by_reset:
+                # The stored flag is kept for manual mode: say so, or a
+                # flag that shows "No" looks lost.
+                reserve += (
+                    " (chosen by reset time; own --reserve flag "
+                    + ("kept for manual mode)" if row["reserveSet"] else "not set)")
+                )
+            print(f"  Priority: {row['priority']}   Reserve: {reserve}"
+                  + f"   Enabled: {'Yes' if row['enabled'] else 'No'}")
             print(f"  Status: {row['status']}"
                   + (f" — {row['reason']}" if row["reason"] else ""))
             print(dimmed(f"  Limits from: {source}"))
@@ -1227,6 +1283,14 @@ Examples:
             )
             print(f"{accent('Set policy')} for Account-{num} ({email}): "
                   + ", ".join(parts))
+            if (
+                args.reserve is not None
+                and load_settings(root).reserve_mode == "latest-reset"
+            ):
+                print(dimmed(
+                    "autoswitch.reserveMode is latest-reset: the reserve flag "
+                    "is stored but ignored until it is back to manual"
+                ))
         elif action in ("enable", "disable"):
             # One source of truth: the existing rotation flag in sequence.json.
             switcher.set_account_disabled(args.account, action == "disable")
@@ -1373,6 +1437,17 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--reserve-mode",
+        choices=("manual", "latest-reset"),
+        default=None,
+        help=(
+            "Which account is the reserve: 'manual' (each account's "
+            "'cswap policy set --reserve' flag; default) or 'latest-reset' "
+            "(the one whose weekly window resets last, so the quota that "
+            "expires first is used first)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1461,10 +1536,15 @@ Defaults live in settings.json in the backup root; flags override them.
                 if settings.weekly_threshold is not None
                 else ""
             )
+            reserve = (
+                ", reserve by reset time"
+                if settings.reserve_mode == "latest-reset"
+                else ""
+            )
             print(
                 dimmed(
                     f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
-                    f"{weekly}, every {settings.interval_seconds:.0f}s"
+                    f"{weekly}{reserve}, every {settings.interval_seconds:.0f}s"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )

@@ -417,7 +417,8 @@ class TestPolicyListAutoswitch:
         block = self._doc(capsys)["autoswitch"]
         assert set(block) == {
             "threshold", "weeklyThreshold", "intervalSeconds", "cooldownSeconds",
-            "hysteresisPct", "strategy", "pausedUntil", "settingsMtime",
+            "hysteresisPct", "strategy", "reserveMode", "pausedUntil",
+            "settingsMtime",
             "lastSwitch", "cooldownUntil", "nextCandidate", "excluded",
             "service", "history", "manualHoldUntil", "manualHoldSeconds",
         }

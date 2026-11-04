@@ -53,12 +53,15 @@ from typing import ClassVar
 from claude_swap import oauth, poll_policy
 from claude_swap.account_policy import (
     AccountPolicyStatus,
+    Identity,
     PolicyTable,
     all_policy_blocked,
     candidate_tiers,
     evaluate_account_policy,
+    latest_reset_reserve,
     load_policies,
     paced_7d_limit,
+    with_single_reserve,
 )
 from claude_swap.autoswitch_files import (
     STATUS_SCHEMA_VERSION,
@@ -618,6 +621,7 @@ class SettingsReloadedEvent(AutoSwitchEvent):
             "cooldownSeconds": s.cooldown_seconds,
             "hysteresisPct": s.hysteresis_pct,
             "strategy": s.strategy,
+            "reserveMode": s.reserve_mode,
             "pausedUntil": s.paused_until,
         }
 
@@ -697,6 +701,28 @@ class ReserveInUseEvent(AutoSwitchEvent):
 
     def human(self) -> str:
         return f"Using reserve account {self.name} (no normal account is available)"
+
+
+@dataclass(frozen=True)
+class ReserveChangedEvent(AutoSwitchEvent):
+    """``autoswitch.reserveMode`` ``latest-reset`` picked another reserve
+    account; ``number`` is None when no account qualifies. ``name`` is a
+    display label, never an email."""
+
+    kind: ClassVar[str] = "reserve-changed"
+    number: str | None
+    name: str | None
+
+    def _fields(self) -> dict:
+        return {"number": self.number, "name": self.name}
+
+    def human(self) -> str:
+        if self.number is None:
+            return (
+                "No reserve account (none qualifies: it needs a recent 7d "
+                "reading, and per-day or scheduled accounts never hold it)"
+            )
+        return f"Reserve is now {self.name} (its 7d window resets last)"
 
 
 # ---------------------------------------------------------------------------
@@ -837,6 +863,41 @@ def escape_candidate(
         if usable:
             return max(usable, key=lambda n: headroom[n]), index, tiers
     return None, None, tiers
+
+
+# autoswitch_state.json: the reserve ``latest-reset`` chose last, by stable
+# identity, so its hysteresis holds across ticks and processes.
+RESERVE_STATE_KEY = "latestResetReserve"
+
+
+def _stored_reserve(state: Mapping) -> Identity | None:
+    entry = state.get(RESERVE_STATE_KEY)
+    if not isinstance(entry, dict) or not isinstance(entry.get("email"), str):
+        return None
+    org = entry.get("organizationUuid")
+    return (entry["email"], org if isinstance(org, str) else "")
+
+
+def effective_policy_table(
+    reserve_mode: str,
+    table: PolicyTable,
+    accounts: Sequence[tuple],
+    state: Mapping,
+    now: float,
+) -> tuple[PolicyTable, Identity | None]:
+    """The policy table every reserve decision reads, plus the reserve
+    ``latest-reset`` picked (None in ``manual`` mode or when no account
+    qualifies).
+
+    ``manual`` returns ``table`` as stored. ``latest-reset`` marks exactly
+    one account as the reserve (``latest_reset_reserve``; ``accounts`` as it
+    documents), starting from the one remembered in ``state``. Shared by the
+    engine and ``cswap policy list`` so both name the same reserve; only the
+    engine writes the pick back (``RESERVE_STATE_KEY``)."""
+    if reserve_mode != "latest-reset":
+        return table, None
+    reserve = latest_reset_reserve(table, accounts, _stored_reserve(state), now)
+    return with_single_reserve(table, reserve), reserve
 
 
 class ThresholdMap(dict):
@@ -1282,6 +1343,60 @@ class AutoSwitchEngine:
             )
         return statuses
 
+    def _apply_reserve_mode(
+        self,
+        settings: AutoSwitchSettings,
+        table: PolicyTable,
+        entries: Mapping,
+        quarantined: set[str],
+        state: dict,
+    ) -> PolicyTable:
+        """``effective_policy_table`` for this tick. A changed
+        ``latest-reset`` pick is remembered in the state file (its hysteresis
+        then holds across processes) and announced; dry-run writes nothing.
+
+        Ranked on each account's last reading (``last_good``, up to
+        ``RESERVE_MAX_AGE_S`` old), not the decision value: a reset time
+        stays true until it passes, and a candidate polled every few minutes
+        would otherwise drop out of the ranking between polls."""
+        if settings.reserve_mode != "latest-reset":
+            return table
+        accounts = []
+        for num in self.switcher.switchable_account_numbers():
+            if num in quarantined:
+                continue
+            ident = self.switcher.account_identity(num)
+            entry = entries.get(num)
+            accounts.append((
+                num,
+                (ident["email"], ident["organizationUuid"]),
+                entry.last_good if entry is not None else None,
+                entry.age_s if entry is not None else None,
+            ))
+        effective, reserve = effective_policy_table(
+            settings.reserve_mode, table, accounts, state, self.clock()
+        )
+        if reserve != _stored_reserve(state) and not self.dry_run:
+
+            def remember(s: dict) -> None:
+                if reserve is None:
+                    s.pop(RESERVE_STATE_KEY, None)
+                else:
+                    s[RESERVE_STATE_KEY] = {
+                        "email": reserve[0],
+                        "organizationUuid": reserve[1],
+                    }
+
+            self._mutate_state(remember)
+            num = next((a[0] for a in accounts if a[1] == reserve), None)
+            self._emit(
+                ReserveChangedEvent(
+                    number=num,
+                    name=self._account_label(num) if num is not None else None,
+                )
+            )
+        return effective
+
     def _account_label(self, num: str) -> str:
         """``#N``, plus the alias when one is set and is not itself an email:
         human event lines end up in the journal, which must not carry
@@ -1642,6 +1757,11 @@ class AutoSwitchEngine:
             quarantined,
             threshold=collect_line,
             weekly_threshold=collect_weekly,
+        )
+        # From here on the reserve flags are the effective ones: under
+        # reserveMode latest-reset, the account whose 7d window resets last.
+        policy = self._apply_reserve_mode(
+            settings, policy, entries, quarantined, state
         )
         # ``active_status``: the active account's policy entry, whatever it
         # sets (reserve, schedule and priority read it). ``active_policy``:
@@ -3448,6 +3568,7 @@ class AutoSwitchEngine:
                 "cooldownSeconds": s.cooldown_seconds,
                 "hysteresisPct": s.hysteresis_pct,
                 "strategy": s.strategy,
+                "reserveMode": s.reserve_mode,
                 "includeApiKeyAccounts": s.include_api_key_accounts,
                 "unhealthyTicks": s.unhealthy_ticks,
                 "model": s.model,

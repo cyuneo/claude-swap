@@ -63,6 +63,10 @@ class AutoSwitchSettings:
     manual_hold_seconds: float = 7200.0
     hysteresis_pct: float = 10.0
     strategy: str = "best"  # "best" (most headroom) or "consume-first" (soonest weekly reset)
+    # Which account is the reserve: "manual" (each account's own --reserve
+    # flag in account_limits.json) or "latest-reset" (exactly one account,
+    # the one whose 7d window resets last; the stored flags are ignored).
+    reserve_mode: str = "manual"
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
@@ -167,6 +171,11 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             "autoswitch", "strategy", "strategy", "choice",
             choices=("best", "consume-first"),
             help="How auto-switch picks the target account",
+        ),
+        SettingSpec(
+            "autoswitch", "reserveMode", "reserve_mode", "choice",
+            choices=("manual", "latest-reset"),
+            help="Reserve account: per-account flags, or the one whose 7d window resets last",
         ),
         SettingSpec(
             "autoswitch", "includeApiKeyAccounts", "include_api_key_accounts", "bool",
@@ -567,6 +576,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("include_api_key_accounts", "include_api_key_accounts"),
         ("model", "model"),
         ("strategy", "strategy"),
+        ("reserve_mode", "reserve_mode"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

@@ -25,6 +25,12 @@ that percentage, never above ``max7d``. Days left unused carry over. For an
 account lent by someone else: it may use a share of its week per day, not the
 whole week in one go.
 
+With ``autoswitch.reserveMode`` set to ``latest-reset`` the stored reserve
+flags are ignored and exactly one account is the reserve: the one whose 7d
+window resets last, i.e. whose quota is least perishable
+(``latest_reset_reserve``). The flags stay stored and apply again in
+``manual`` mode.
+
 An optional ``schedule`` (e.g. ``["09:00-14:00"]``, local time of the machine
 running ``cswap auto``) restricts an account to those hours: outside them it
 counts as blocked, inside them it is preferred over every other account until
@@ -40,7 +46,7 @@ import json
 import logging
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 
@@ -48,6 +54,7 @@ from claude_swap import oauth
 from claude_swap.exceptions import ConfigError
 from claude_swap.poll_policy import parse_reset_ts
 from claude_swap.settings import _read_raw_for_write, atomic_write_json
+from claude_swap.usage_store import TRUST_MAX_AGE_S
 
 POLICY_FILENAME = "account_limits.json"
 POLICY_SCHEMA_VERSION = 1
@@ -630,3 +637,126 @@ def all_policy_blocked(
     return bool(candidates) and all(
         (s := statuses.get(n)) is not None and s.blocked for n in candidates
     )
+
+
+# ---------------------------------------------------------------------------
+# Reserve by reset time (autoswitch.reserveMode = "latest-reset")
+# ---------------------------------------------------------------------------
+
+# The reserve only moves to an account whose 7d window resets this much
+# later than the current reserve's, so two near-equal resets never trade the
+# role back and forth as readings arrive.
+RESERVE_HYSTERESIS_S = 3600.0
+# A reading older than this cannot rank an account for the reserve role:
+# the age past which the engine treats any reading as unknown.
+RESERVE_MAX_AGE_S = TRUST_MAX_AGE_S
+
+
+def reserve_reset_ts(
+    last_good: dict | None, now: float, age_s: float | None = 0.0
+) -> float | None:
+    """The 7d reset that ranks an account for the reserve role.
+
+    The window's reset while it is still ahead. ``inf`` when the week holds
+    no perishable quota at all: not started (0% and no reset reported) or
+    already rolled over (a reset in the past, from a reading taken before
+    it). None when the account cannot be judged: no 7d reading, or a
+    reading (``age_s``: its age) older than ``RESERVE_MAX_AGE_S`` or of
+    unknown age. Every usable account is read far more often than that, so
+    a reading this old belongs to one that cannot be read (expired login,
+    long fetch failures); it must not keep the role, least of all through a
+    reset that has passed and so ranks as ``inf`` forever."""
+    if age_s is None or age_s > RESERVE_MAX_AGE_S:
+        return None
+    window = last_good.get("seven_day") if isinstance(last_good, dict) else None
+    if not isinstance(window, dict):
+        return None
+    reset = parse_reset_ts(window.get("resets_at"))
+    if reset is None:
+        return float("inf") if window.get("pct") == 0 else None
+    return reset if reset > now else float("inf")
+
+
+def _slot_order(num: str) -> tuple[int, str]:
+    return (int(num), "") if num.isdigit() else (1 << 30, num)
+
+
+def pick_latest_reset_reserve(
+    resets: Mapping[str, float],
+    previous: str | None,
+    hysteresis_s: float = RESERVE_HYSTERESIS_S,
+) -> str | None:
+    """The slot whose 7d window resets last (``resets``: slot → reset).
+
+    Ties keep ``previous`` (the reserve so far) when it is among them, else
+    the lowest slot number. ``previous`` also keeps the role until another
+    account resets more than ``hysteresis_s`` later than it does."""
+    if not resets:
+        return None
+    latest = max(resets.values())
+    tied = [n for n, ts in resets.items() if ts == latest]
+    best = previous if previous in tied else min(tied, key=_slot_order)
+    if (
+        previous in resets
+        and previous != best
+        and not latest > resets[previous] + hysteresis_s
+    ):
+        return previous
+    return best
+
+
+def latest_reset_reserve(
+    table: PolicyTable,
+    accounts: Sequence[tuple[str, Identity, dict | None]],
+    previous: Identity | None,
+    now: float,
+) -> Identity | None:
+    """The one reserve account under ``latest-reset``, or None.
+
+    ``accounts``: ``(slot, identity, last reading[, its age in seconds])``
+    for every account ``cswap auto`` may switch to (enabled, switchable, not
+    quarantined), the active one included; a missing age counts as fresh.
+    Never the reserve: an account paced per day (``daily7d``, a lent
+    account), one with a ``schedule`` (the reserve role would override its
+    time window: a reserve is left as soon as a normal account qualifies),
+    and one ``reserve_reset_ts`` cannot judge.
+    ``previous`` is the reserve chosen last time (see
+    ``pick_latest_reset_reserve`` for ties and the hysteresis)."""
+    resets: dict[str, float] = {}
+    identities: dict[str, Identity] = {}
+    for num, identity, last_good, *age in accounts:
+        policy = table.get(*identity)
+        if policy is not None and (
+            policy.daily_7d is not None or policy.schedule
+        ):
+            continue
+        ts = reserve_reset_ts(last_good, now, age[0] if age else 0.0)
+        if ts is None:
+            continue
+        resets[num] = ts
+        identities[num] = identity
+    previous_num = next(
+        (n for n, ident in identities.items() if ident == previous), None
+    )
+    pick = pick_latest_reset_reserve(resets, previous_num)
+    return identities[pick] if pick is not None else None
+
+
+def with_single_reserve(
+    table: PolicyTable, reserve: Identity | None
+) -> PolicyTable:
+    """``table`` with ``reserve`` as the only reserve account (none when
+    None); an entry is added for it if it has none. The stored file is not
+    touched."""
+    policies = {
+        identity: (
+            policy if policy.reserve == (identity == reserve)
+            else replace(policy, reserve=identity == reserve)
+        )
+        for identity, policy in table.policies.items()
+    }
+    if reserve is not None and reserve not in policies:
+        policies[reserve] = AccountPolicy(
+            email=reserve[0], organization_uuid=reserve[1], reserve=True
+        )
+    return PolicyTable(policies=policies, warnings=table.warnings)
