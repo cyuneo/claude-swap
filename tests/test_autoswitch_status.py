@@ -48,6 +48,7 @@ from tests.test_autoswitch import EngineHarness
 STATUS_KEYS = {
     "schemaVersion", "pid", "startedAt", "lastTickAt", "nextTickAt",
     "outcome", "trigger", "reason", "detail", "active", "paused", "settings",
+    "effectiveLine",
 }
 
 
@@ -421,8 +422,16 @@ class TestPolicyListAutoswitch:
             "settingsMtime",
             "lastSwitch", "cooldownUntil", "nextCandidate", "excluded",
             "service", "history", "manualHoldUntil", "manualHoldSeconds",
+            "windowCapacity", "capacityDefaultRatio", "atRisk",
+            "burnRateLine", "spreadSteps", "effectiveLine",
+            "burnRateLineStored", "spreadStepsStored",
         }
         assert block["threshold"] == 98.0 and block["pausedUntil"] is None
+        assert block["windowCapacity"] is True
+        assert block["burnRateLine"] is True
+        assert block["spreadSteps"] is None
+        assert block["effectiveLine"] is None  # no running engine
+        assert block["capacityDefaultRatio"] == 0.14
         assert isinstance(block["settingsMtime"], float)
         assert block["nextCandidate"] == {
             "number": "1", "reserve": True, "priority": 100,
@@ -459,6 +468,23 @@ class TestPolicyListAutoswitch:
         status["settings"]["intervalSeconds"] = 120  # 3 x 120 = 360
         status_path(root).write_text(json.dumps(status))
         assert self._doc(capsys)["autoswitch"]["service"]["stale"] is False
+
+    def test_effective_line_only_for_the_account_active_now(self, fleet, capsys):
+        root = fleet.switcher.backup_dir
+        line = {"account": "3", "line": 62.0, "maxLine": 98.0, "reason": "burn-rate"}
+        status = {"schemaVersion": 1, "lastTickAt": time.time(),
+                  "settings": {"intervalSeconds": 60, "burnRateLine": False},
+                  "effectiveLine": line}
+        status_path(root).write_text(json.dumps(status))
+        block = self._doc(capsys)["autoswitch"]
+        assert block["effectiveLine"] == line
+        # a CLI flag runs the engine without the line; settings.json says on
+        assert block["burnRateLine"] is False
+        assert block["burnRateLineStored"] is True
+        # after a switch the engine's last line is the previous account's
+        status["effectiveLine"] = dict(line, account="1")
+        status_path(root).write_text(json.dumps(status))
+        assert self._doc(capsys)["autoswitch"]["effectiveLine"] is None
 
     def test_history_last_switch_cooldown_pause(self, fleet, capsys):
         root = fleet.switcher.backup_dir

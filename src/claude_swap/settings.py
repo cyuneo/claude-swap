@@ -67,6 +67,19 @@ class AutoSwitchSettings:
     # flag in account_limits.json) or "latest-reset" (exactly one account,
     # the one whose 7d window resets last; the stored flags are ignored).
     reserve_mode: str = "manual"
+    # consume-first: an account whose weekly quota cannot be used up before
+    # its 7d reset unless every remaining 5h window is used goes first
+    # (window_capacity.py); off = soonest weekly reset only.
+    window_capacity: bool = True
+    # Lower the active account's switch line by what it is expected to burn
+    # before the next reading can arrive (burn_line.py), so fast parallel use
+    # leaves before it hits the limit. The line never rises above
+    # ``threshold`` (the max line, 最高额度).
+    burn_rate_line: bool = True
+    # Spread mode (平摊): comma-separated ascending pct steps (e.g. "50,70,80")
+    # all accounts are filled to round by round, the last round being the max
+    # line. None = off (the default).
+    spread_steps: str | None = None
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
@@ -123,7 +136,7 @@ class SettingSpec:
     section: str  # top-level JSON section ("autoswitch", "ui", "updates")
     json_key: str  # camelCase key inside the section
     field: str  # snake_case AutoSwitchSettings field
-    kind: str  # "float" | "int" | "bool" | "choice" | "string" | "pause"
+    kind: str  # "float" | "int" | "bool" | "choice" | "string" | "pause" | "steps"
     lo: float | None = None
     hi: float | None = None
     choices: tuple[str, ...] = ()
@@ -145,7 +158,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
     for spec in (
         SettingSpec(
             "autoswitch", "threshold", "threshold", "float", 50.0, 99.9,
-            help="Switch when the 5h window (or any window, if no weekly line) reaches this pct",
+            help="Max line (最高额度): switch when the 5h window (or any window, if no weekly line) reaches this pct; burn-rate and spread lines never go above it",
         ),
         SettingSpec(
             "autoswitch", "weeklyThreshold", "weekly_threshold", "float", 50.0, 99.9,
@@ -176,6 +189,18 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             "autoswitch", "reserveMode", "reserve_mode", "choice",
             choices=("manual", "latest-reset"),
             help="Reserve account: per-account flags, or the one whose 7d window resets last",
+        ),
+        SettingSpec(
+            "autoswitch", "windowCapacity", "window_capacity", "bool",
+            help="consume-first: use first the accounts whose weekly quota would expire unused (counted in 5h windows)",
+        ),
+        SettingSpec(
+            "autoswitch", "burnRateLine", "burn_rate_line", "bool",
+            help="Leave the active account early when it burns fast, by what it would burn before the next reading (never above the max line)",
+        ),
+        SettingSpec(
+            "autoswitch", "spreadSteps", "spread_steps", "steps",
+            help="Spread mode (平摊): fill all accounts round by round to these pct steps, e.g. 50,70,80, then the max line (unset: off)",
         ),
         SettingSpec(
             "autoswitch", "includeApiKeyAccounts", "include_api_key_accounts", "bool",
@@ -262,6 +287,8 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             kwargs[spec.field] = bool(value)
         elif spec.kind == "pause":
             kwargs[spec.field] = normalize_paused_until(value)
+        elif spec.kind == "steps":
+            kwargs[spec.field] = normalize_spread_steps(value)
         elif spec.kind == "string":
             # A non-empty string keeps as-is; anything else reverts to default
             # (None) so a null/garbage settings.json value disables the filter.
@@ -400,6 +427,43 @@ _BOOL_WORDS = {
 }
 
 
+def parse_spread_steps(text: str) -> tuple[float, ...]:
+    """Strictly parse ``"50,70,80"``: numbers in 1..99.9, strictly ascending,
+    at most 10. Raises ValueError with a readable message."""
+    parts = [p.strip() for p in str(text).replace(" ", ",").split(",") if p.strip()]
+    if not parts:
+        raise ValueError("expects pct steps such as 50,70,80")
+    if len(parts) > 10:
+        raise ValueError("at most 10 steps")
+    steps: list[float] = []
+    for part in parts:
+        try:
+            value = float(part.rstrip("%"))
+        except ValueError:
+            raise ValueError(f"'{part}' is not a number") from None
+        if not math.isfinite(value) or not 1.0 <= value <= 99.9:
+            raise ValueError(f"step {part} is outside 1..99.9")
+        if steps and value <= steps[-1]:
+            raise ValueError("steps must be strictly ascending")
+        steps.append(value)
+    return tuple(steps)
+
+
+def normalize_spread_steps(value) -> str | None:
+    """Lenient load: a valid step list in canonical form, anything else None
+    (spread off)."""
+    if isinstance(value, (list, tuple)):
+        value = ",".join(str(v) for v in value)
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        steps = parse_spread_steps(value)
+    except ValueError:
+        _logger.warning("settings.json: invalid autoswitch.spreadSteps %r; spread off", value)
+        return None
+    return ",".join(f"{v:g}" for v in steps)
+
+
 def parse_setting_value(spec: SettingSpec, raw_value: str):
     """Strictly parse a CLI-provided string for `cswap config set`.
 
@@ -437,6 +501,12 @@ def parse_setting_value(spec: SettingSpec, raw_value: str):
                 "'cswap auto --resume' set it for you"
             )
         return number
+    if spec.kind == "steps":
+        try:
+            steps = parse_spread_steps(raw_value)
+        except ValueError as exc:
+            raise ConfigError(f"{spec.dotted}: {exc}") from None
+        return ",".join(f"{v:g}" for v in steps)
     if spec.kind == "string":
         value = raw_value.strip()
         if not value:
@@ -577,6 +647,9 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("model", "model"),
         ("strategy", "strategy"),
         ("reserve_mode", "reserve_mode"),
+        ("window_capacity", "window_capacity"),
+        ("burn_rate_line", "burn_rate_line"),
+        ("spread_steps", "spread_steps"),
     ):
         value = getattr(args, attr, None)
         if value is not None:

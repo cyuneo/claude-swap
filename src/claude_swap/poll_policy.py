@@ -106,6 +106,11 @@ CANDIDATE_MAX_INTERVAL_S = 600.0
 # forward.
 EXHAUSTED_INTERVAL_S = 600.0
 
+# The burn-rate line may bring the active account's next poll forward to the
+# urgent cadence at most this many times per trailing hour: urgent polls come
+# out of the same ~8-10 requests/hour of headroom as everything above.
+BURN_URGENT_MAX_PER_HOUR = 6
+
 # An account whose binding (max) pct moved at least this much between polls
 # is being consumed somewhere (this machine, another PC, session mode) →
 # tighten; an unmoved one backs off toward its ceiling. Urgent mode reads the

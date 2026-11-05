@@ -732,6 +732,8 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         pause_active,
         settings_path,
     )
+    from claude_swap import window_capacity as wcap
+    from claude_swap.account_policy import policy_key
 
     root = switcher.backup_dir
     now = time.time()
@@ -781,6 +783,25 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         running = (service.get("settings") or {}).get("reserveMode")
         if running in ("manual", "latest-reset"):
             reserve_mode = running
+    # The window-capacity setting in effect, the same way.
+    window_capacity = settings.window_capacity
+    if service is not None and not service["stale"]:
+        running = (service.get("settings") or {}).get("windowCapacity")
+        if isinstance(running, bool):
+            window_capacity = running
+    # Burn-rate line and spread steps in effect, and the active account's
+    # effective line (only a running engine knows its readings).
+    burn_rate_line = settings.burn_rate_line
+    spread_steps = settings.spread_steps
+    effective_line = None
+    if service is not None and not service["stale"]:
+        running_settings = service.get("settings") or {}
+        if isinstance(running_settings.get("burnRateLine"), bool):
+            burn_rate_line = running_settings["burnRateLine"]
+        if "spreadSteps" in running_settings:
+            spread_steps = running_settings["spreadSteps"]
+        if isinstance(service.get("effectiveLine"), dict):
+            effective_line = service["effectiveLine"]
 
     snapshot = switcher.accounts_snapshot(fetch=set())
     # The reserve flags as the engine reads them (reserveMode latest-reset:
@@ -804,6 +825,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
     )
     rows: list[dict] = []
     statuses: dict = {}
+    capacities: dict = {}
     seen = set()
     for acc in snapshot.accounts:
         stored = table.get(acc.email, acc.org_uuid)
@@ -847,6 +869,26 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         else:
             state_, status = "ready", "Ready"
         usage = acc.usage
+        # Window capacity from the last reading (store only), with the
+        # ratio and at-risk flag the engine keeps in autoswitch_state.json.
+        capacity = None
+        if acc.kind != "api_key":
+            ratio_state, was_at_risk = wcap.load_entry(
+                state, policy_key(acc.email, acc.org_uuid or "")
+            )
+            reading = (
+                usage.last_good
+                if usage.age_s is not None
+                and usage.age_s <= wcap.READING_MAX_AGE_S
+                else None
+            )
+            ac = wcap.account_capacity(
+                policy, reading, line, models, now,
+                settings.weekly_threshold, ratio_state, was_at_risk,
+                wcap.plan_ratio(switcher, acc.number, acc.email),
+            )
+            capacities[acc.number] = ac
+            capacity = wcap.capacity_json(ac, usage.age_s)
         rows.append({
             "number": acc.number,
             "name": acc.alias or acc.email,
@@ -885,6 +927,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             "switchable": (
                 acc.switchable and not acc.disabled and acc.kind != "api_key"
             ),
+            "capacity": capacity,
         })
     for identity, policy in table.policies.items():
         if identity not in seen:
@@ -911,6 +954,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
                 "resetsAt5h": None, "resetsAt7d": None,
                 "usageAgeSeconds": None, "lastError": None,
                 "quarantined": None, "switchable": False,
+                "capacity": None,
             })
 
     # -- where an escape would go now, and why the others would not --------
@@ -1013,11 +1057,34 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         history, active_number, settings.manual_hold_seconds, now
     )
 
+    # The engine's line for the account it last ticked on; after a switch it
+    # says nothing about the account active now.
+    if effective_line is not None and str(effective_line.get("account")) != active_number:
+        effective_line = None
+
     try:
         settings_mtime = settings_path(root).stat().st_mtime
     except OSError:
         settings_mtime = None
     paused_until = normalize_paused_until(settings.paused_until)
+
+    # Accounts whose weekly quota is at risk, in the engine's order: the open
+    # 5h window with room that expires soonest first, then the soonest 7d
+    # reset.
+    at_risk = [
+        str(num)
+        for num, ac in sorted(
+            (
+                (num, ac) for num, ac in capacities.items()
+                if ac.at_risk and ac.capacity is not None
+                # Only what the engine could use: not disabled or quarantined.
+                and by_num[num]["switchable"] and not by_num[num]["quarantined"]
+            ),
+            key=lambda item: (
+                wcap.expiry_ts(item[1].capacity), item[1].capacity.resets_at7
+            ),
+        )
+    ]
     block = {
         "threshold": settings.threshold,
         "weeklyThreshold": settings.weekly_threshold,
@@ -1026,6 +1093,15 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         "hysteresisPct": settings.hysteresis_pct,
         "strategy": settings.strategy,
         "reserveMode": reserve_mode,
+        "windowCapacity": window_capacity,
+        "burnRateLine": burn_rate_line,
+        # What settings.json says; a `cswap auto` flag can override it above.
+        "burnRateLineStored": settings.burn_rate_line,
+        "spreadStepsStored": settings.spread_steps,
+        "spreadSteps": spread_steps,
+        "effectiveLine": effective_line,
+        "capacityDefaultRatio": wcap.DEFAULT_RATIO,
+        "atRisk": at_risk,
         "pausedUntil": paused_until if pause_active(paused_until, now) else None,
         "settingsMtime": settings_mtime,
         "lastSwitch": last_switch,
@@ -1239,6 +1315,18 @@ Examples:
                   + f"   Enabled: {'Yes' if row['enabled'] else 'No'}")
             print(f"  Status: {row['status']}"
                   + (f" — {row['reason']}" if row["reason"] else ""))
+            cap = row.get("capacity")
+            if cap is not None:
+                hours = max(0.0, (cap["resetsAt7d"] - time.time()) / 3600)
+                print(
+                    f"  Weekly{' (at risk)' if cap['atRisk'] else ''}: about "
+                    f"{cap['usable7d']:.0f}% usable before the 7d reset "
+                    f"(in {hours:.1f}h), about {cap['expiring7d']:.0f}% will "
+                    f"expire; one full 5h window ~ {cap['ratio'] * 100:.1f}% "
+                    "of the week ("
+                    + ("learned" if cap["ratioLearned"] else "still learning")
+                    + ")"
+                )
             print(dimmed(f"  Limits from: {source}"))
         elif action == "set":
             updates: dict = {}
@@ -1386,9 +1474,9 @@ Defaults live in settings.json in the backup root; flags override them.
         type=float,
         metavar="PCT",
         help=(
-            "Switch when the active account's 5h window (or any window, "
-            "without a weekly line) reaches this utilization (50-99.9; "
-            "default 90)"
+            "Max line (最高额度): switch when the active account's 5h window "
+            "(or any window, without a weekly line) reaches this utilization "
+            "(50-99.9; default 90). Burn-rate and spread lines never go above it"
         ),
     )
     parser.add_argument(
@@ -1445,6 +1533,38 @@ Defaults live in settings.json in the backup root; flags override them.
             "'cswap policy set --reserve' flag; default) or 'latest-reset' "
             "(the one whose weekly window resets last, so the quota that "
             "expires first is used first)"
+        ),
+    )
+    parser.add_argument(
+        "--window-capacity",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "consume-first: use first an account whose weekly quota would "
+            "expire unused even if every remaining 5h window were used "
+            "(default: on; --no-window-capacity ranks by soonest weekly "
+            "reset only)"
+        ),
+    )
+    parser.add_argument(
+        "--burn-rate-line",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Leave the active account early when it burns fast: lower its "
+            "line by what it would burn before the next reading (never above "
+            "the max line; default: on)"
+        ),
+    )
+    parser.add_argument(
+        "--spread-steps",
+        metavar="STEPS",
+        default=None,
+        help=(
+            "Spread mode (平摊): fill all accounts round by round to these "
+            "pct steps, e.g. 50,70,80, then the max line; accounts whose "
+            "weekly quota would expire unused still run to the max line "
+            "(default: off)"
         ),
     )
     parser.add_argument(
@@ -1512,6 +1632,14 @@ Defaults live in settings.json in the backup root; flags override them.
                 error("Error: Do not run this script as root (unless running in a container)")
                 sys.exit(1)
 
+        if getattr(args, "spread_steps", None) is not None:
+            from claude_swap.settings import parse_spread_steps
+
+            try:
+                parse_spread_steps(args.spread_steps)
+            except ValueError as exc:
+                error(f"Error: --spread-steps: {exc}")
+                sys.exit(2)
         settings = merged_with_cli(load_settings(switcher.backup_dir), args)
         engine = AutoSwitchEngine(
             switcher,
@@ -1541,10 +1669,20 @@ Defaults live in settings.json in the backup root; flags override them.
                 if settings.reserve_mode == "latest-reset"
                 else ""
             )
+            capacity = (
+                ", window capacity"
+                if settings.strategy == "consume-first"
+                and settings.window_capacity
+                else ""
+            )
+            if settings.spread_steps:
+                capacity += f", spread {settings.spread_steps}"
+            if settings.burn_rate_line:
+                capacity += ", burn-rate line"
             print(
                 dimmed(
-                    f"Auto-switch running: threshold {pct_label(settings.threshold)}%"
-                    f"{weekly}{reserve}, every {settings.interval_seconds:.0f}s"
+                    f"Auto-switch running: max line {pct_label(settings.threshold)}%"
+                    f"{weekly}{reserve}{capacity}, every {settings.interval_seconds:.0f}s"
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
@@ -1991,7 +2129,7 @@ Commands:
   %(prog)s export <path>              export accounts
   %(prog)s import <path>              import accounts
   %(prog)s import-usage <path>        adopt usage another machine read (list --json)
-  %(prog)s observe-usage <path>       adopt a setup-token's usage from the status line
+  %(prog)s observe-usage <path>       adopt the active account's usage from the status line
   %(prog)s tui                        interactive dashboard (also: bare %(prog)s)
   %(prog)s watch                      dashboard, opened on the live watch page
   %(prog)s menubar                    macOS menu bar app

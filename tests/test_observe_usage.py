@@ -111,14 +111,77 @@ class TestObserveUsage:
         observe_usage(s, "-")
         assert _entry(s).last_good is not None
 
-    def test_refused_for_an_oauth_active_slot(self, temp_home: Path, capsys):
+    def test_adopted_into_an_active_oauth_slot_without_a_hold(
+        self, temp_home: Path, capsys
+    ):
+        """OAuth slots take live readings too; their own polling stays on."""
         s = _switcher(temp_home, live=OAUTH_EMAIL)
         _observe(s, temp_home, _observation())
 
+        entry = _entry(s, "1")
+        assert entry.last_good["five_hour"]["pct"] == 42.0
+        assert entry.held_until is None
+        err = capsys.readouterr().err
+        assert "Adopted usage for slot 1" in err
+        assert "@" not in err
+
+    def test_oauth_slot_refused_too_close_to_the_switch(self, temp_home: Path, capsys):
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        switched_at = time.time() - 300.0
+        append_history(
+            s.backup_dir, from_number=2, to_number=1, trigger="manual", at=switched_at
+        )
+        doc = _observation()
+        doc["requestedAt"] = switched_at + OBSERVE_SWITCH_MARGIN_S - 5
+        _observe(s, temp_home, doc)
+
+        assert _entry(s, "1").last_good is None
+        assert "after the last switch" in capsys.readouterr().err
+
+    def test_oauth_slot_refused_without_a_request_time_or_when_stale(
+        self, temp_home: Path, capsys
+    ):
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        _observe(s, temp_home, _observation(age_s=None))
+        _observe(s, temp_home, _observation(age_s=OBSERVE_MAX_AGE_S + 60))
         assert _entry(s, "1").last_good is None
         err = capsys.readouterr().err
-        assert "Refused: slot 1 is not a setup-token account" in err
-        assert "@" not in err
+        assert "no request time" in err and "old (limit" in err
+
+    def test_oauth_slot_refused_on_another_slots_window(self, temp_home: Path, capsys):
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        now = time.time()
+        _store_reading(s, "2", TOKEN_EMAIL, now + 3600, now + 3 * 86400 + 0.6)
+        _observe(s, temp_home, _observation(
+            seven_day={"pct": 80.0, "resetsAt": now + 3 * 86400}
+        ))
+        assert _entry(s, "1").last_good is None
+        assert "shows slot 2's usage window" in capsys.readouterr().err
+
+    def test_newest_wins_between_observed_and_polled(self, temp_home: Path):
+        """By measurement time: an older observation never replaces a poll,
+        a newer one does, and a later poll replaces it again."""
+        from claude_swap.usage_store import FetchRecord
+
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        store = s._usage_store
+        ident = {"1": (OAUTH_EMAIL, "")}
+        reset = _iso(time.time() + 3600)
+        polled = usage_from_json({"fiveHour": {"pct": 60.0, "resetsAt": reset}})
+        observed = usage_from_json({"fiveHour": {"pct": 75.0, "resetsAt": reset}})
+        t0 = time.time()
+        store.clock = lambda: t0
+        store.record({"1": FetchRecord(usage=polled)}, ident)
+        assert store.adopt({"1": (observed, 30.0)}, ident) == set()
+        assert _entry(s, "1").last_good["five_hour"]["pct"] == 60.0
+
+        store.clock = lambda: t0 + 100
+        assert store.adopt({"1": (observed, 10.0)}, ident) == {"1"}
+        assert _entry(s, "1").last_good["five_hour"]["pct"] == 75.0
+
+        store.clock = lambda: t0 + 200
+        store.record({"1": FetchRecord(usage=polled)}, ident)
+        assert _entry(s, "1").last_good["five_hour"]["pct"] == 60.0
 
     def test_refused_for_an_api_key_slot(self, temp_home: Path, capsys):
         s = _switcher(temp_home)
@@ -128,7 +191,7 @@ class TestObserveUsage:
         _observe(s, temp_home, _observation())
 
         assert _entry(s).last_good is None
-        assert "is not a setup-token account" in capsys.readouterr().err
+        assert "is not an OAuth or setup-token account" in capsys.readouterr().err
 
     def test_refused_without_an_active_slot(self, temp_home: Path, capsys):
         s = _switcher(temp_home, live="stranger@example.com")
@@ -465,3 +528,51 @@ class TestAnotherSlotsWindow:
         _store_reading(s, "1", OAUTH_EMAIL, None, now + 3 * 86400 + 3600)  # an hour apart
         _observe(s, temp_home, _observation(seven_day={"pct": 17.0, "resetsAt": now + 3 * 86400}))
         assert _entry(s).last_good is not None
+
+
+class TestOAuthSlotReading:
+    """A status-line reading on a polled (OAuth) slot."""
+
+    def test_polled_scoped_windows_and_spend_survive(self, temp_home: Path):
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        now = time.time()
+        stored = {
+            "five_hour": {"pct": 10.0, "resets_at": _iso(now + 3600)},
+            "seven_day": {"pct": 30.0, "resets_at": _iso(now + 3 * 86400)},
+            "scoped": {"seven_day_fable": {"pct": 97.0, "resets_at": _iso(now + 86400)}},
+            "spend": {"used": 1.0},
+        }
+        s._usage_store.adopt({"1": (stored, 600.0)}, {"1": (OAUTH_EMAIL, "")})
+        _observe(s, temp_home, _observation(
+            five_hour={"pct": 42.0, "resetsAt": now + 3600}
+        ))
+        good = _entry(s, "1").last_good
+        assert good["five_hour"]["pct"] == 42.0
+        assert good["seven_day"]["pct"] == 30.0  # absent from the reading
+        assert good["scoped"] == stored["scoped"]
+        assert good["spend"] == stored["spend"]
+
+    def test_refused_when_the_weekly_reset_is_not_the_slots_own(
+        self, temp_home: Path, capsys
+    ):
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        now = time.time()
+        s._usage_store.clock = lambda: now - 600  # the stored poll is older
+        _store_reading(s, "1", OAUTH_EMAIL, now + 3600, now + 3 * 86400)
+        _observe(s, temp_home, _observation(
+            seven_day={"pct": 95.0, "resetsAt": now + 5 * 86400}
+        ))
+        assert _entry(s, "1").last_good["seven_day"]["pct"] == 80.0
+        err = capsys.readouterr().err
+        assert "not this slot's" in err and "@" not in err
+
+    def test_a_rolled_over_stored_week_does_not_refuse(self, temp_home: Path):
+        s = _switcher(temp_home, live=OAUTH_EMAIL)
+        now = time.time()
+        s._usage_store.clock = lambda: now - 600  # the stored poll is older
+        _store_reading(s, "1", OAUTH_EMAIL, None, now - 60)
+        s._usage_store.clock = time.time
+        _observe(s, temp_home, _observation(
+            seven_day={"pct": 3.0, "resetsAt": now + 7 * 86400}
+        ))
+        assert _entry(s, "1").last_good["seven_day"]["pct"] == 3.0

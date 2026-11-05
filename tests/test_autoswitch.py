@@ -3135,7 +3135,10 @@ class TestConsumeFirstStrategy:
         assert h.active_number() == 1
         holds = [e for e in h.events if isinstance(e, NoSwitchEvent)]
         assert [e.reason for e in holds] == ["already-consuming-soonest"]
-        assert holds[0].detail == "no sooner-resetting account with room to spare"
+        # The window-capacity rule (on by default) names at-risk accounts too.
+        assert holds[0].detail == (
+            "no sooner-resetting or at-risk account with room to spare"
+        )
 
     def test_single_account_below_threshold_is_no_action(self, temp_home):
         # Exit-code parity with `best`: a healthy below-threshold tick with

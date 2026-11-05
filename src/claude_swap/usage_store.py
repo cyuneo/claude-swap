@@ -917,6 +917,16 @@ class UsageStore:
                 fetched_at = None
             last_good = row.get("lastGood")
             age_s = (now - fetched_at) if fetched_at is not None else None
+            # A status-line reading renews only 5h and 7d: a caller gated on
+            # per-model windows too has data as old as the last full poll.
+            polled_at = _polled_at(row)
+            if (
+                models
+                and polled_at != fetched_at
+                and len(oauth.relevant_windows(last_good, models))
+                > len(oauth.relevant_windows(last_good))
+            ):
+                age_s = (now - polled_at) if polled_at is not None else None
             consecutive_failures = int(row.get("consecutiveFailures") or 0)
             next_poll_at = _num_or_none(row.get("nextPollAt"))
             last_attempt_at = _num_or_none(row.get("lastAttemptAt"))
@@ -1111,6 +1121,7 @@ class UsageStore:
             if rec.error is None:
                 row["lastGood"] = rec.usage
                 row["fetchedAt"] = now
+                row.pop("polledAt", None)
                 # Replace the old, possibly due plan in the outcome transaction
                 # so no collector can slip into a record→replan gap.
                 plan = plans.get(num) if plans is not None else None
@@ -1181,6 +1192,7 @@ class UsageStore:
         readings: dict[str, tuple[dict, float]],
         identities: dict[str, Identity],
         hold_s: float | None = None,
+        merge_windows: bool = False,
     ) -> set[str]:
         """Merge measurements another machine took for the same accounts.
 
@@ -1206,6 +1218,14 @@ class UsageStore:
         collection back when it lapses. The latest hold replaces an earlier
         one, so ``hold_s`` 0 lifts it; ``None`` leaves it as it is. Returns
         the slots whose ``lastGood`` was replaced.
+
+        ``merge_windows``: the reading is partial (the status line knows only
+        5h and 7d), so its windows go over the stored ``lastGood`` and
+        everything else there (scoped model windows, spend, a window the
+        reading omits) stays, and ``polledAt`` stays on the last full reading:
+        ``fetchedAt`` moves, but what stayed is no newer, so on-demand
+        collectors keep polling on the old schedule (``_row_eligible``) and a
+        caller gated on the scoped windows keeps their age (``entries``).
         """
         if not readings:
             return set()
@@ -1217,7 +1237,16 @@ class UsageStore:
             fetched_at = now - max(0.0, age_s)
             stored = _num_or_none(row.get("fetchedAt"))
             if stored is None or fetched_at > stored:
-                row["lastGood"] = usage
+                old = row.get("lastGood")
+                row["lastGood"] = (
+                    {**old, **usage}
+                    if merge_windows and isinstance(old, dict)
+                    else usage
+                )
+                if merge_windows:
+                    row["polledAt"] = _polled_at(row)
+                else:
+                    row.pop("polledAt", None)
                 row["fetchedAt"] = fetched_at
                 stored = fetched_at
                 adopted.add(num)
@@ -1284,6 +1313,13 @@ def _num_or_none(value: object) -> float | None:
     return float(value) if isinstance(value, (int, float)) else None
 
 
+def _polled_at(row: dict) -> float | None:
+    """When the row's last full reading was taken: a reading that only renews
+    5h and 7d (``adopt``, ``merge_windows``) moves ``fetchedAt`` alone and
+    keeps this in ``polledAt``; without that field they are the same time."""
+    return _num_or_none(row["polledAt"] if "polledAt" in row else row.get("fetchedAt"))
+
+
 def _row_eligible(
     row: dict, now: float, respect_plans: bool, repair_overslept: bool = False
 ) -> bool:
@@ -1303,8 +1339,8 @@ def _row_eligible(
         now,
     ):
         return False
-    fetched_at = _num_or_none(row.get("fetchedAt"))
-    stale = fetched_at is None or (now - fetched_at) > SERVE_TTL_S
+    polled_at = _polled_at(row)
+    stale = polled_at is None or (now - polled_at) > SERVE_TTL_S
     next_poll_at = _num_or_none(row.get("nextPollAt"))
     poll_due = next_poll_at is not None and now >= next_poll_at
     overslept = repair_overslept and _plan_oversleeps_interval(

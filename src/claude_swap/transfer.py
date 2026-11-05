@@ -839,6 +839,27 @@ def _same_window_as(
     return None
 
 
+def _not_own_window(
+    switcher: ClaudeAccountSwitcher, num: str, windows: dict, now: float
+) -> bool:
+    """The reading's 7d reset differs from the slot's stored, unexpired one.
+
+    A 7d reset does not move until its window rolls over, so that is another
+    account's reading. Nothing stored, or a stored window already past its
+    reset, cannot be told apart.
+    """
+    if "sevenDay" not in windows:
+        return False
+    seen = parse_reset_ts(windows["sevenDay"]["resetsAt"])
+    row = switcher._usage_store._read_rows().get(num)
+    last_good = row.get("lastGood") if isinstance(row, dict) else None
+    window = last_good.get("seven_day") if isinstance(last_good, dict) else None
+    reset = parse_reset_ts(window.get("resets_at")) if isinstance(window, dict) else None
+    if seen is None or reset is None or reset <= now:
+        return False
+    return abs(reset - seen) > OBSERVE_SAME_RESET_S
+
+
 def _last_switch_at(switcher: ClaudeAccountSwitcher) -> float | None:
     """When cswap last switched accounts, as the newest of what a switch leaves.
 
@@ -881,20 +902,22 @@ def observe_usage(switcher: ClaudeAccountSwitcher, source: str) -> None:
     status line; a status-line hook hands them here. The document carries no
     identity, so the reading is attributed to the live login's slot, and only
     when the session uses the live login (not a token from an environment
-    variable, ``tokenFromEnv``), that slot is a setup-token, and the request
-    behind the reading is recent and was sent late enough after cswap's last
-    switch (``OBSERVE_SWITCH_MARGIN_S``) to have been made with this slot's
-    token. The reading is dated by that request (``requestedAt``). Timing
-    cannot see every request in a session (an interrupted reply, background
-    agents retrying on the old token), so a reading whose window reset is
-    another slot's is refused too (``_same_window_as``). Other
-    slots fetch the endpoint themselves, and a possibly misattributed reading
-    must not replace that.
+    variable, ``tokenFromEnv``), that slot is an OAuth-kind slot (setup-tokens
+    included), and the request behind the reading is recent and was sent late
+    enough after cswap's last switch (``OBSERVE_SWITCH_MARGIN_S``) to have been
+    made with this slot's token. The reading is dated by that request
+    (``requestedAt``). Timing cannot see every request in a session (an
+    interrupted reply, background agents retrying on the old token), so a
+    reading whose window reset is another slot's is refused too
+    (``_same_window_as``), and so is one on a polled slot whose 7d reset is not
+    the slot's own (``_not_own_window``: a session on a login cswap does not
+    manage).
 
     Refusals are not errors: one line on stderr says why and nothing is
-    written. An adopted reading holds collectors off the slot
-    (``OBSERVE_HOLD_S``), so they stop asking the endpoint while readings
-    keep arriving.
+    written. Newest measurement wins, polled or observed. Only a setup-token
+    slot, which cannot be polled, is held off collectors (``OBSERVE_HOLD_S``);
+    on a polled slot the reading's 5h and 7d windows go over the stored
+    reading, keeping its per-model windows and spend, and polling goes on.
 
     Args:
         switcher: Initialized ClaudeAccountSwitcher.
@@ -973,11 +996,13 @@ def observe_usage(switcher: ClaudeAccountSwitcher, source: str) -> None:
         return
     record = (switcher._get_sequence_data() or {}).get("accounts", {}).get(num, {})
     email = record.get("email", "")
-    if switcher.account_kind_for(num) != "oauth" or not email.endswith(
-        _TOKEN_EMAIL_SUFFIX
-    ):
-        _eprint(f"Refused: slot {num} is not a setup-token account")
+    if switcher.account_kind_for(num) != "oauth":
+        _eprint(f"Refused: slot {num} is not an OAuth or setup-token account")
         return
+    # Setup-token slots cannot be polled at all, so a reading holds the
+    # collector off them; an OAuth slot keeps its own polling and the reading
+    # only adds a newer point (newest wins by measurement time either way).
+    is_token = email.endswith(_TOKEN_EMAIL_SUFFIX)
     if not windows:
         _eprint(f"Refused: every window in the reading for slot {num} has reset")
         return
@@ -1004,12 +1029,19 @@ def observe_usage(switcher: ClaudeAccountSwitcher, source: str) -> None:
             "window (the session has not had a reply on this slot's login yet)"
         )
         return
+    if not is_token and _not_own_window(switcher, num, windows, now):
+        _eprint(
+            f"Refused: the reading for slot {num} shows a weekly reset that is "
+            "not this slot's (a session on another login?)"
+        )
+        return
 
     org_uuid = record.get("organizationUuid") or ""
     adopted = switcher._usage_store.adopt(
         {num: (usage, max(0.0, now - requested_at))},
         {num: (email, org_uuid)},
-        hold_s=OBSERVE_HOLD_S,
+        hold_s=OBSERVE_HOLD_S if is_token else None,
+        merge_windows=not is_token,
     )
     if num in adopted:
         _eprint(f"Adopted usage for slot {num}")

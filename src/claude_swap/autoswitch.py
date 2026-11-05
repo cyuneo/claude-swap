@@ -61,6 +61,7 @@ from claude_swap.account_policy import (
     latest_reset_reserve,
     load_policies,
     paced_7d_limit,
+    policy_key,
     with_single_reserve,
 )
 from claude_swap.autoswitch_files import (
@@ -70,7 +71,7 @@ from claude_swap.autoswitch_files import (
     redact_emails,
     write_status,
 )
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, window_line
 from claude_swap.locking import FileLock
@@ -89,8 +90,14 @@ from claude_swap.settings import (
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import due_candidate, plan_oversleeps_interval
+from claude_swap.window_capacity import plan_ratio
+from claude_swap import window_capacity as wcap
+from claude_swap import burn_line as bl
+from claude_swap.settings import parse_spread_steps
+from claude_swap.window_capacity import AccountCapacity
 
 STATE_FILENAME = "autoswitch_state.json"
+BURN_STATE_FILENAME = "autoswitch_burn.json"
 STATE_SCHEMA_VERSION = 1
 
 # Triggers that are optimizations rather than escapes: they honor the
@@ -403,6 +410,10 @@ class PollEvent(AutoSwitchEvent):
     # Human-only label of the active account ("#2" or "#2 (alias)"); never an
     # email, so the journal of a long-running `cswap auto` carries none.
     label: str = ""
+    # The active account's effective 5h line and why (burn_line.py): numbers
+    # only, e.g. {"line": 78, "maxLine": 98, "reason": "burn-rate",
+    # "burnRate5hPerMin": 5.2, ...}. Additive field, emitted when set.
+    line_info: dict = field(default_factory=dict)
 
     def _fields(self) -> dict:
         fields = {
@@ -410,6 +421,8 @@ class PollEvent(AutoSwitchEvent):
             "headroomPct": self.headroom,
             "threshold": self.threshold,
         }
+        if self.line_info:
+            fields["effectiveLine"] = self.line_info
         if self.fetch_errors:
             fields["fetchErrors"] = self.fetch_errors
         if self.windows:
@@ -467,6 +480,15 @@ class PollEvent(AutoSwitchEvent):
             )
         else:
             switch_at = f"switch at {pct_label(line)}%"
+        info = self.line_info
+        if info and info.get("reason") in ("burn-rate", "spread"):
+            eff = info.get("line")
+            if info["reason"] == "burn-rate":
+                rate = info.get("burnRate5hPerMin")
+                why = f"burn {rate:g}/min" if rate is not None else "burn rate"
+            else:
+                why = f"spread step {pct_label(info.get('spreadStep') or 0)}%"
+            switch_at += f", now {pct_label(eff)}% ({why})"
         return f"{self.label or f'#{num}'}: {used} ({switch_at}){tail}"
 
 
@@ -483,15 +505,22 @@ class SwitchEvent(AutoSwitchEvent):
     # Human-only label of the target ("#3" or "#3 (alias)"); the JSON keeps
     # the full ``to`` ref, the human line never names an email.
     to_label: str = ""
+    # Set when the window-capacity rule chose the target because its weekly
+    # quota is at risk: {"reason": "at-risk", "usable7dPct", "expiring7dPct",
+    # "slackWindows"}. Additive field, emitted only when set.
+    capacity: dict | None = None
 
     def _fields(self) -> dict:
-        return {
+        fields = {
             "trigger": self.trigger,
             "from": self.from_ref,
             "to": self.to_ref,
             "warnings": self.warnings,
             "dryRun": self.dry_run,
         }
+        if self.capacity is not None:
+            fields["capacity"] = self.capacity
+        return fields
 
     def human(self) -> str:
         src = f"#{self.from_ref.get('number')}" if self.from_ref else "(none)"
@@ -501,7 +530,8 @@ class SwitchEvent(AutoSwitchEvent):
             else "?"
         )
         prefix = "[dry-run] would switch" if self.dry_run else "Switched"
-        return f"{prefix} {src} -> {dst} ({self.trigger})"
+        why = ", weekly quota at risk" if self.capacity is not None else ""
+        return f"{prefix} {src} -> {dst} ({self.trigger}{why})"
 
 
 @dataclass(frozen=True)
@@ -622,6 +652,9 @@ class SettingsReloadedEvent(AutoSwitchEvent):
             "hysteresisPct": s.hysteresis_pct,
             "strategy": s.strategy,
             "reserveMode": s.reserve_mode,
+            "windowCapacity": s.window_capacity,
+            "burnRateLine": s.burn_rate_line,
+            "spreadSteps": s.spread_steps,
             "pausedUntil": s.paused_until,
         }
 
@@ -723,6 +756,62 @@ class ReserveChangedEvent(AutoSwitchEvent):
                 "reading, and per-day or scheduled accounts never hold it)"
             )
         return f"Reserve is now {self.name} (its 7d window resets last)"
+
+
+@dataclass(frozen=True)
+class CapacityRiskEvent(AutoSwitchEvent):
+    """An account's weekly quota became (or stopped being) at risk of
+    expiring unused (window_capacity.py). Emitted on a flip only, and on
+    the first observation only when at risk. ``name`` is a display label,
+    never an email."""
+
+    kind: ClassVar[str] = "capacity-at-risk"
+    number: str
+    name: str
+    at_risk: bool
+    remaining7: float
+    usable7: float
+    expiring7: float
+    slack: float
+    resets_at7: float
+    # Hours until the 7d reset, for the human line (the clock is the
+    # engine's, which tests fake).
+    hours_to_reset: float = 0.0
+
+    def _fields(self) -> dict:
+        return {
+            "number": self.number,
+            "name": self.name,
+            "atRisk": self.at_risk,
+            "remaining7dPct": round(self.remaining7, 1),
+            "usable7dPct": round(self.usable7, 1),
+            "expiring7dPct": round(self.expiring7, 1),
+            "slackWindows": round(self.slack, 2),
+            "resetsAt7d": self.resets_at7,
+        }
+
+    def human(self) -> str:
+        if not self.at_risk:
+            return (
+                f"{self.name}: weekly quota no longer at risk "
+                f"(slack {self.slack:.1f} windows)"
+            )
+        return (
+            f"{self.name}: weekly quota at risk: {self.remaining7:.0f}% left, "
+            f"about {self.usable7:.0f}% usable before its 7d reset in "
+            f"{self.hours_to_reset:.1f}h, about {self.expiring7:.0f}% will "
+            f"expire (slack {self.slack:.1f} windows)"
+        )
+
+
+def _capacity_note(c: wcap.Capacity) -> dict:
+    """SwitchEvent.capacity for a target chosen because it is at risk."""
+    return {
+        "reason": "at-risk",
+        "usable7dPct": round(c.usable7, 1),
+        "expiring7dPct": round(c.expiring7, 1),
+        "slackWindows": round(c.slack, 2),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -1051,6 +1140,29 @@ class AutoSwitchEngine:
         self._tick_record: dict = {}
         self._paused_until: float | str | None = None
         self._in_loop = False
+        # Window capacity: identity key → at-risk flag last reported. Only
+        # dry-run reads it (it writes no state, so without it every tick
+        # would re-announce the same flip); real ticks read the state file.
+        self._risk_memory: dict[str, bool] = {}
+        # Per tick: account → (policy entry, learned ratio state), so the
+        # consume-first phase-2 refetch recomputes capacity on fresh usage.
+        self._capacity_inputs: dict = {}
+        # When this tick collected usage (set by `_collect_scheduled_usage`).
+        self._collected_at: float = self._started_at
+        # Burn-rate line: readings per (account, window), the active account
+        # they were taken for, and the rates carried over a switch.
+        self._burn_tracks: dict[tuple[str, str], bl.WindowTrack] = {}
+        self._burn_active: str | None = None
+        self._burn_carry: tuple[float, dict[str, float]] = (float("-inf"), {})
+        self._burn_escape = False
+        # This tick is the last one that can leave before the wall.
+        self._burn_last_chance = False
+        # Whether this tick's collection already refetched every candidate.
+        self._collect_escalated = False
+        self._line_info: dict = {}
+        self._burn_loaded = False
+        # When the burn-rate line last brought a poll forward (trailing hour).
+        self._burn_urgent_at: list[float] = []
 
     # -- state file ---------------------------------------------------------
 
@@ -1397,6 +1509,158 @@ class AutoSwitchEngine:
             )
         return effective
 
+    def _capacity_accounts(self, quarantined: set[str]) -> list[str]:
+        """Accounts the window-capacity rule looks at: switchable, not
+        quarantined, not API-key (those have no weekly window)."""
+        return [
+            n
+            for n in self.switcher.switchable_account_numbers()
+            if n not in quarantined
+            and self.switcher.account_kind_for(n) != "api_key"
+        ]
+
+    def _update_window_capacity(
+        self,
+        entries: Mapping,
+        usage: dict[str, dict | str | None],
+        policy: PolicyTable,
+        thresholds: Mapping[str, float],
+        settings: AutoSwitchSettings,
+        state: dict,
+        quarantined: set[str],
+        now: float,
+    ) -> dict[str, AccountCapacity]:
+        """Learn each account's weekly-per-5h ratio from its latest reading,
+        compute its window capacity and at-risk flag, persist both, and
+        announce flips. Runs every tick whatever the strategy or pause (the
+        status views read it); only consume-first ranking uses the result.
+
+        Learning reads the measurement itself (``last_good`` and when it was
+        fetched), not the decision value, so a slightly older reading still
+        counts; readings are account-wide, so every computer's work is in
+        them, and adopted readings (import-usage, the setup-token status
+        line) carry their own fetch time. No new requests: only entries this
+        tick already collected. Capacity uses the decision values ranking
+        uses. Dry-run writes nothing. ``now``: the tick's collection time
+        (no extra clock read)."""
+        cap_map: dict[str, AccountCapacity] = {}
+        inputs: dict = {}
+        learned: dict[str, tuple[str, str, str, wcap.Reading]] = {}
+        flips: list[tuple[str, str, AccountCapacity]] = []
+        changed = False
+        for num in self._capacity_accounts(quarantined):
+            ident = self.switcher.account_identity(num)
+            email, org = ident["email"], ident["organizationUuid"] or ""
+            key = policy_key(email, org)
+            st, was = wcap.load_entry(state, key)
+            if self.dry_run:
+                was = self._risk_memory.get(key, was)
+            entry = entries.get(num)
+            reading = (
+                wcap.reading_from(entry.last_good, entry.fetched_at)
+                if entry is not None and entry.sentinel is None
+                else None
+            )
+            st2 = wcap.learn(st, reading) if reading is not None else st
+            if st2 is not st:
+                learned[num] = (key, email, org, reading)
+                changed = True
+            entry_policy = policy.get(email, org)
+            prior = self._plan_ratio(num, email)
+            ac = wcap.account_capacity(
+                entry_policy,
+                usage.get(num),
+                thresholds[num],
+                self._models,
+                now,
+                settings.weekly_threshold,
+                st2,
+                was,
+                prior,
+            )
+            inputs[num] = (entry_policy, st2, prior)
+            cap_map[num] = ac
+            if ac.at_risk != bool(was) and (was is not None or ac.at_risk):
+                flips.append((num, key, ac))
+                changed = True
+        self._capacity_inputs = inputs
+        if changed and not self.dry_run:
+            idents = {
+                num: (key, email, org)
+                for num, (key, email, org, _) in learned.items()
+            }
+            for num, key, _ac in flips:
+                if num not in idents:
+                    ident = self.switcher.account_identity(num)
+                    idents[num] = (
+                        key, ident["email"], ident["organizationUuid"] or ""
+                    )
+
+            def persist(s: dict) -> None:
+                # Re-learn from what is stored NOW: a concurrent loop or a
+                # cron --once may have counted this reading already, and
+                # learn() ignores a reading no newer than the stored one.
+                for num, (key, email, org) in idents.items():
+                    stored, _ = wcap.load_entry(s, key)
+                    if num in learned:
+                        stored = wcap.learn(stored, learned[num][3])
+                    wcap.store_entry(
+                        s, key, email, org, stored, cap_map[num].at_risk, now
+                    )
+                wcap.prune(s, now)
+
+            self._mutate_state(persist)
+        for num, key, ac in flips:
+            self._risk_memory[key] = ac.at_risk
+            c = ac.capacity
+            self._emit(
+                CapacityRiskEvent(
+                    number=num,
+                    name=self._account_label(num),
+                    at_risk=ac.at_risk,
+                    remaining7=c.remaining7 if c else 0.0,
+                    usable7=c.usable7 if c else 0.0,
+                    expiring7=c.expiring7 if c else 0.0,
+                    slack=c.slack if c else 0.0,
+                    resets_at7=c.resets_at7 if c else 0.0,
+                    hours_to_reset=(
+                        max(0.0, (c.resets_at7 - now) / 3600.0) if c else 0.0
+                    ),
+                )
+            )
+        return cap_map
+
+    def _plan_ratio(self, num: str, email: str) -> float:
+        """The account's starting ratio from its saved oauthAccount (plan
+        fields only; never credentials)."""
+        return plan_ratio(self.switcher, num, email)
+
+    def _capacity_snapshot(
+        self,
+        usage: dict[str, dict | str | None],
+        thresholds: Mapping[str, float],
+        settings: AutoSwitchSettings,
+        flags: Mapping[str, bool],
+        now: float,
+    ) -> dict[str, AccountCapacity]:
+        """Capacity on a fresh usage snapshot (the consume-first phase-2
+        refetch): the ratios and flags this tick already holds, no learning,
+        no state, no events."""
+        return {
+            num: wcap.account_capacity(
+                entry_policy,
+                usage.get(num),
+                thresholds[num],
+                self._models,
+                now,
+                settings.weekly_threshold,
+                st,
+                flags.get(num),
+                prior,
+            )
+            for num, (entry_policy, st, prior) in self._capacity_inputs.items()
+        }
+
     def _account_label(self, num: str) -> str:
         """``#N``, plus the alias when one is set and is not itself an email:
         human event lines end up in the journal, which must not carry
@@ -1564,6 +1828,396 @@ class AutoSwitchEngine:
         # Per-model windows never take max_7d: they keep the weekly line.
         week_lines = [seven, weekly] if self._models else [seven]
         return five, min(week_lines)
+
+    # -- burn-rate line and spread rounds (burn_line.py) -------------------
+
+    def _window_limits(
+        self,
+        num: str,
+        policy: PolicyTable | None,
+        thresholds: Mapping[str, float],
+        settings: AutoSwitchSettings,
+    ) -> tuple[float, float]:
+        """An account's max lines: (5h, 7d) — its own max5h/max7d where it
+        has them, else its switch line and the weekly line."""
+        line = thresholds[num]
+        five = line
+        seven = settings.weekly_threshold if settings.weekly_threshold is not None else line
+        if policy:
+            ident = self.switcher.account_identity(num)
+            entry = policy.get(ident["email"], ident["organizationUuid"])
+            if entry is not None:
+                if entry.max_5h is not None:
+                    five = entry.max_5h
+                if entry.max_7d is not None:
+                    seven = entry.max_7d
+        return five, seven
+
+    def _read_burn_file(self) -> tuple[object, bl.BurnState | None]:
+        """The burn file's document and state; (None, None) when unreadable."""
+        try:
+            doc = json.loads(
+                (self.switcher.backup_dir / BURN_STATE_FILENAME).read_text(encoding="utf-8")
+            )
+            return doc, bl.state_from_json(doc)
+        except (OSError, ValueError, TypeError, AttributeError, KeyError):
+            return None, None
+
+    def _load_burn_state(self, now: float) -> None:
+        """Pick up the readings an earlier process kept (restart, ``--once``)."""
+        self._burn_loaded = True
+        _, state = self._read_burn_file()
+        if state is None:
+            return
+        state = bl.drop_future(state, now)
+        # What this process learned first (none on a normal start) wins.
+        self._burn_tracks = {**state.tracks, **self._burn_tracks}
+        if self._burn_active is None:
+            self._burn_active = state.active
+            self._burn_carry = state.carry
+        self._burn_urgent_at = state.urgent_at
+
+    def _save_burn_state(self, now: float) -> None:
+        """Numbers only: slot numbers, times, percentages. Written on change.
+
+        Merged with the file under a lock: a loop engine and a cron ``--once``
+        can run side by side, and the hourly urgent-poll cap is about the
+        token, so each must count the other's stamps."""
+        if self.dry_run:
+            return
+        mine = bl.BurnState(
+            self._burn_tracks, self._burn_active, self._burn_carry,
+            self._burn_urgent_at,
+        )
+        try:
+            with FileLock(self.switcher.backup_dir / ".autoswitch_burn.lock"):
+                raw, disk = self._read_burn_file()
+                merged = bl.merge_states(mine, disk, now)
+                self._burn_tracks = merged.tracks
+                self._burn_carry = merged.carry
+                self._burn_urgent_at = merged.urgent_at
+                doc = bl.state_to_json(merged)
+                if doc != raw:
+                    atomic_write_json(
+                        self.switcher.backup_dir / BURN_STATE_FILENAME, doc
+                    )
+        except (OSError, LockError) as exc:
+            _logger.debug("burn state not saved: %s", exc)
+
+    def _apply_dynamic_lines(
+        self,
+        current: str,
+        entries: Mapping,
+        usage: dict[str, dict | str | None],
+        policy: PolicyTable | None,
+        thresholds: Mapping[str, float],
+        settings: AutoSwitchSettings,
+        risk_flags: Mapping[str, bool],
+        quarantined: set[str],
+        *,
+        learn: bool = True,
+        now: float | None = None,
+    ) -> dict[str, dict | str | None]:
+        """Usage as the switch gates should judge it: each window raised by
+        the points its line is lowered (burn rate on the active account,
+        spread step on every non-exempt account). Never mutates ``usage``.
+
+        Also records ``self._line_info`` (status, journal, events: numbers
+        only) and ``self._burn_escape`` (the active account is projected to
+        reach 100% before a newer reading: leaving may skip the cooldown).
+        """
+        # This tick's collection time: no extra clock read per tick.
+        now = self._collected_at if now is None else now
+        self._burn_escape = False
+        self._burn_last_chance = False
+        if not self._burn_loaded:
+            self._load_burn_state(now)
+        if learn and current != self._burn_active:
+            # The workload moves with the switch: carry its rates over. A hop
+            # too quick for a rate of its own keeps what was carried here.
+            prev = self._burn_active
+            if prev is not None:
+                carry_at, carried = self._burn_carry
+                self._burn_carry = (
+                    now,
+                    {
+                        **(carried if now - carry_at <= bl.CARRY_S else {}),
+                        **{
+                            key[1]: r
+                            for key, track in self._burn_tracks.items()
+                            if key[0] == prev
+                            and (r := track.rate(now, carry_at)) is not None
+                        },
+                    },
+                )
+            self._burn_active = current
+
+        def window(value: object, key: str) -> tuple[float, float | None] | None:
+            w = value.get(key) if isinstance(value, dict) else None
+            if not isinstance(w, dict) or not isinstance(w.get("pct"), (int, float)):
+                return None
+            return float(w["pct"]), _parse_reset_ts(w.get("resets_at"))
+
+        entry = entries.get(current) if hasattr(entries, "get") else None
+        fetched_at = getattr(entry, "fetched_at", None)
+        rates: dict[str, float | None] = {}
+        margins: dict[str, float] = {}
+        five_line, seven_line = self._window_limits(current, policy, thresholds, settings)
+        limits = {"five_hour": five_line, "seven_day": seven_line}
+        # How long until a newer reading: the planned poll interval, or the
+        # spacing of recent readings when they come faster (status line).
+        gap = poll_policy.MIN_INTERVAL_S
+        planned = getattr(entry, "poll_interval_s", None)
+        if isinstance(planned, (int, float)) and planned > 0:
+            # Not capped at the normal active cadence: after a 429 the next
+            # poll really is this far away, and the floor still bounds the line.
+            gap = max(planned, poll_policy.URGENT_INTERVAL_S)
+        backoff_until = getattr(entry, "backoff_until", None)
+        if isinstance(backoff_until, (int, float)):
+            gap = max(gap, backoff_until - now)
+        five_track = self._burn_tracks.get((current, "five_hour"))
+        if five_track is not None and len(five_track.samples) >= 2:
+            a, b = five_track.samples[-2], five_track.samples[-1]
+            if now - b.t <= poll_policy.MIN_INTERVAL_S:
+                gap = min(gap, max(b.t - a.t, settings.interval_seconds))
+        lead = bl.lead_seconds(gap, settings.interval_seconds)
+        carry_at, carried = self._burn_carry
+        # Whether the wall comes before a later tick could get a switch
+        # through (the reading's age included): this tick is the last chance.
+        # And how much room is left by then.
+        last_chance = False
+        room_then = 100.0
+        for key in ("five_hour", "seven_day"):
+            track = self._burn_tracks.setdefault((current, key), bl.WindowTrack())
+            reading = window(usage.get(current), key)
+            if learn and reading is not None and fetched_at is not None:
+                track.add(fetched_at, reading[0], reading[1])
+            # Only readings since the account became active: on one used an
+            # hour ago the idle time would read as a slow workload.
+            rate = own_rate = track.rate(now, carry_at)
+            if rate is None and now - carry_at <= bl.CARRY_S:
+                rate = carried.get(key)
+            rates[key] = rate
+            # Own readings only: a carried rate may be over already, and hops
+            # on it could chain with nothing to correct them.
+            if reading is not None and own_rate is not None:
+                ahead = bl.lead_seconds(
+                    now - (fetched_at if fetched_at is not None else now),
+                    settings.interval_seconds,
+                )
+                burn = rate * ahead / 60.0
+                room_then = min(room_then, 100.0 - reading[0] - burn)
+                last_chance = last_chance or reading[0] + burn * bl.SAFETY >= 100.0
+            if not settings.burn_rate_line or reading is None:
+                margins[key] = 0.0
+                continue
+            raw = bl.raw_margin(rate, lead)
+            latched = bl.latch(track, raw) if learn else max(raw, track.margin)
+            line = bl.burn_line(limits[key], latched)
+            margins[key] = limits[key] - line
+            if reading[0] < 100.0 and reading[0] + raw >= 100.0:
+                self._burn_escape = True
+            if learn and key == "five_hour":
+                self._maybe_poll_urgently(current, entry, reading[0], line, rate, now)
+
+        # Spread: the round over every eligible account's 5h usage.
+        steps: tuple[float, ...] = ()
+        if settings.spread_steps:
+            try:
+                steps = parse_spread_steps(settings.spread_steps)
+            except ValueError:
+                steps = ()
+        step: float | None = None
+        spread_margin: dict[str, float] = {}
+        if steps:
+            pcts = []
+            nums = [
+                n for n in self.switcher.switchable_account_numbers()
+                if n not in quarantined and not risk_flags.get(n)
+                and (settings.include_api_key_accounts
+                     or self.switcher.account_kind_for(n) != "api_key")
+            ]
+            for n in nums:
+                if policy:
+                    ident = self.switcher.account_identity(n)
+                    pe = policy.get(ident["email"], ident["organizationUuid"])
+                    if pe is not None and pe.reserve:
+                        continue
+                reading = window(usage.get(n), "five_hour")
+                if reading is None:
+                    continue
+                five, seven = self._window_limits(n, policy, thresholds, settings)
+                if reading[0] >= five:
+                    continue
+                # An account that could not take the switch must not hold the
+                # round: every other account would carry the step's margin
+                # with nowhere to go. So the ranking's landing test on what is
+                # left once its 5h is at the step (spread_round keeps that
+                # hysteresis away): every other window, per-model ones too,
+                # with the weekly burn and the hysteresis still to spare.
+                add7 = margins.get("seven_day", 0.0)
+                room_needed = add7 + settings.hysteresis_pct
+                week = window(usage.get(n), "seven_day")
+                if week is not None and seven - week[0] < room_needed:
+                    continue
+                value = usage[n]
+                rest = self._binding(
+                    {k: v for k, v in value.items() if k != "five_hour"},
+                    settings,
+                    thresholds[n],
+                )
+                # Headroom counts from 100: an active at its line still has
+                # the 100 - threshold above it.
+                if rest is not None and (
+                    rest.over
+                    or rest.line_headroom - (100.0 - settings.threshold)
+                    < room_needed
+                ):
+                    continue
+                # Over a daily pace or off its schedule: no target this round.
+                if policy and self._policy_statuses(
+                    policy, [n], usage, thresholds
+                )[n].blocked:
+                    continue
+                pcts.append(reading[0])
+            max_line = settings.threshold
+            step = bl.spread_round(steps, max_line, pcts, settings.hysteresis_pct)
+            if step < max_line:
+                for n in usage:
+                    if risk_flags.get(n):
+                        continue  # 快过期的照样用满
+                    five, _ = self._window_limits(n, policy, thresholds, settings)
+                    if five > step:
+                        spread_margin[n] = five - step
+            # A round only brings a switch forward, it never cancels one: an
+            # active account really over its line, or about to hit the wall,
+            # leaves for any account with real room.
+            active_binding = self._binding(
+                usage.get(current), settings, thresholds[current]
+            )
+            if self._burn_escape or (
+                active_binding is not None and active_binding.over
+            ):
+                spread_margin = {
+                    n: m for n, m in spread_margin.items() if n == current
+                }
+
+        burn5 = margins.get("five_hour", 0.0)
+        spread5 = spread_margin.get(current, 0.0)
+        if spread5 > 0 and spread5 >= burn5:
+            reason = "spread"
+        elif burn5 > 0 or margins.get("seven_day", 0.0) > 0:
+            reason = "burn-rate"
+        else:
+            reason = "max"
+
+        def r2(v: float | None) -> float | None:
+            return None if v is None else round(v, 2)
+
+        self._line_info = {
+            "account": str(current),
+            "line": round(five_line - max(burn5, spread5), 2),
+            "maxLine": five_line,
+            "reason": reason,
+            "burnRate5hPerMin": r2(rates.get("five_hour")),
+            "burnRate7dPerMin": r2(rates.get("seven_day")),
+            "weeklyLine": round(seven_line - margins.get("seven_day", 0.0), 2),
+            "leadS": round(lead),
+            "spreadStep": step,
+            "spreadSteps": list(steps),
+        }
+
+        projected = dict(usage)
+        active_value = usage.get(current)
+        active_room = oauth.account_headroom(
+            active_value if isinstance(active_value, dict) else None, self._models
+        )
+        self._burn_last_chance = last_chance and self._burn_escape
+        if active_room is not None and self._burn_last_chance:
+            active_room = max(0.0, min(active_room, room_then))
+        for n, value in usage.items():
+            # The burn belongs to the workload, not the account: a candidate
+            # is judged by what it would burn too, so an account just left is
+            # not pulled straight back and left again (each move rebuilds the
+            # prompt cache everywhere).
+            add5 = max(spread_margin.get(n, 0.0), burn5)
+            add7 = margins.get("seven_day", 0.0)
+            # Except when the active account is about to hit the wall: then an
+            # account with clearly more real room is a target. Requiring the
+            # gain keeps these moves monotone, so they cannot flap. At the last
+            # chance the room to beat is what is left by the next one: this is
+            # the at-limit escape, a tick before the wall instead of one after.
+            if self._burn_escape and n != current and active_room is not None:
+                room = oauth.account_headroom(
+                    value if isinstance(value, dict) else None, self._models
+                )
+                if room is not None and room >= active_room + settings.hysteresis_pct:
+                    add5, add7 = spread_margin.get(n, 0.0), 0.0
+            if not isinstance(value, dict) or (add5 <= 0 and add7 <= 0):
+                continue
+            new = dict(value)
+            for key, add in (("five_hour", add5), ("seven_day", add7)):
+                w = value.get(key)
+                if add > 0 and isinstance(w, dict) and isinstance(w.get("pct"), (int, float)):
+                    pct = float(w["pct"])
+                    if pct < 100.0:
+                        # Short of 100: a projection is not a real limit, so
+                        # the trigger stays a departure, never "at-limit".
+                        new[key] = dict(w, pct=min(pct + add, 99.99))
+            projected[n] = new
+        if learn:
+            self._save_burn_state(now)
+        return projected
+
+    def _maybe_poll_urgently(
+        self,
+        num: str,
+        entry: object,
+        pct: float,
+        line: float,
+        rate: float | None,
+        now: float,
+    ) -> None:
+        """Bring the active account's next poll forward to the urgent cadence
+        when, at its burn rate, it reaches its line before that poll.
+        Within poll_policy's limits: never sooner than URGENT_INTERVAL_S after
+        the last reading, never during a 429 floor, backoff or adopted hold,
+        at most BURN_URGENT_MAX_PER_HOUR times an hour. Only when the reading
+        can still change what happens: not at or over the line (the engine
+        already knows), not paused, not on a manual hold."""
+        if pct >= line or pct >= 100.0:
+            return
+        eta = bl.seconds_to_line(pct, line, rate)
+        next_poll = getattr(entry, "next_poll_at", None)
+        if eta is None or next_poll is None or now + eta >= next_poll:
+            return
+        self._bring_poll_forward(num, entry, now)
+
+    def _bring_poll_forward(self, num: str, entry: object, now: float) -> None:
+        """The active account's next poll at the urgent cadence, within the
+        limits ``_maybe_poll_urgently`` lists."""
+        next_poll = getattr(entry, "next_poll_at", None)
+        if self.dry_run or next_poll is None or self._paused_until is not None:
+            return
+        if entry.recent_429(now) or entry.in_backoff(now) or entry.held(now):
+            return
+        target = max(now, (entry.fetched_at or now) + poll_policy.URGENT_INTERVAL_S)
+        if target >= next_poll:
+            return
+        self._burn_urgent_at = [t for t in self._burn_urgent_at if now - t < 3600.0]
+        if len(self._burn_urgent_at) >= poll_policy.BURN_URGENT_MAX_PER_HOUR:
+            return
+        if self._manual_hold_until(num):
+            return
+        self._burn_urgent_at.append(now)
+        ident = self.switcher.account_identity(num)
+        try:
+            self.switcher._usage_store.set_poll_plan(
+                {num: (target, poll_policy.URGENT_INTERVAL_S)},
+                {num: (ident["email"], ident["organizationUuid"] or "")},
+            )
+        except (OSError, ValueError):
+            pass
 
     def _refresh_poll_policy_inputs(
         self, thresholds: ThresholdMap, policy: PolicyTable | None = None
@@ -1763,6 +2417,17 @@ class AutoSwitchEngine:
         policy = self._apply_reserve_mode(
             settings, policy, entries, quarantined, state
         )
+        # Window capacity: learned and flagged on every tick, paused or not
+        # and whatever the strategy (the status views show it); ranking reads
+        # it only under consume-first with autoswitch.windowCapacity on.
+        cap_map = self._update_window_capacity(
+            entries, usage, policy, thresholds, settings, state, quarantined,
+            self._collected_at,
+        )
+        risk_flags = {num: ac.at_risk for num, ac in cap_map.items()}
+        capacity_rule = (
+            settings.strategy == "consume-first" and settings.window_capacity
+        )
         # ``active_status``: the active account's policy entry, whatever it
         # sets (reserve, schedule and priority read it). ``active_policy``:
         # only when that entry is a personal limit — its own max5h/max7d, or
@@ -1770,12 +2435,26 @@ class AutoSwitchEngine:
         # judged on its own lines and departs via ``policy-limit`` (no
         # cooldown, no hysteresis); an entry that merely sets priority,
         # reserve or a schedule departs through the normal threshold path.
+        # Burn-rate line and spread rounds: learn from the real readings, then
+        # judge every gate below on the projected usage (pct + the points the
+        # line is lowered by). The poll event still logs the real numbers.
+        real_usage = usage
+        real_headroom = headroom
+        projected = self._apply_dynamic_lines(
+            current, entries, usage, policy, thresholds, settings,
+            risk_flags, quarantined,
+        )
         active_status: AccountPolicyStatus | None = None
         active_policy: AccountPolicyStatus | None = None
         if policy:
+            # Real numbers: a lowered line is a departure (cooldown, manual
+            # hold), never a personal limit reached.
             status = self._policy_statuses(
-                policy, [current], usage, thresholds
+                policy, [current], real_usage, thresholds
             )[current]
+            active_lowered_blocked = self._policy_statuses(
+                policy, [current], projected, thresholds
+            )[current].blocked
             if status.configured:
                 active_status = status
                 if status.has_own_limit or status.off_schedule:
@@ -1795,6 +2474,7 @@ class AutoSwitchEngine:
                     else {}
                 ),
                 label=self._account_label(current),
+                line_info=dict(self._line_info),
                 fetch_errors={
                     num: entry.last_error
                     for num, entry in entries.items()
@@ -1812,6 +2492,8 @@ class AutoSwitchEngine:
 
         if not self._model_check_done:
             self._check_model_names(quarantined, usage)
+        usage = projected
+        headroom = _headroom_by_account(usage, self._models)
 
         if self._paused_until is not None:
             # Paused: the poll above keeps every view live, but nothing
@@ -1850,7 +2532,7 @@ class AutoSwitchEngine:
             # account_limits.json) is judged on its own 5h/7d limits — each
             # window separately, as a hard cap — instead of the switch line.
             if active_policy is not None:
-                below = not active_policy.blocked
+                below = not active_lowered_blocked
             else:
                 below = (
                     not active_binding.over
@@ -1906,7 +2588,7 @@ class AutoSwitchEngine:
                     trigger = "consume-first"
             elif active_headroom <= 0:
                 trigger = "at-limit"
-            elif active_policy is not None:
+            elif active_policy is not None and active_policy.blocked:
                 # Personal hard limit: an escape like at-limit (no hysteresis,
                 # no cooldown), but NOT an Anthropic rate limit — say so.
                 trigger = "policy-limit"
@@ -1967,7 +2649,23 @@ class AutoSwitchEngine:
                 return TickOutcome.NO_ACTION
             trigger = "failover"
 
-        if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(state):
+        # An escape is judged on real numbers from here on: the active account
+        # is really out, so what a target would burn must not hide real room.
+        escaping = trigger in ("at-limit", "policy-limit", "failover")
+        if escaping:
+            usage = real_usage
+            headroom = real_headroom
+            active_headroom = headroom.get(current)
+
+        # A departure the burn rate says reaches 100% before a newer reading
+        # can arrive skips the cooldown (the wall costs more than the cache
+        # rebuild). A manual hold still stands: the user chose this account.
+        burn_escape = trigger == "proactive" and self._burn_escape
+        if (
+            trigger in _COOLDOWN_TRIGGERS
+            and not burn_escape
+            and self._in_cooldown(state)
+        ):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
         if trigger in _COOLDOWN_TRIGGERS and self._manual_hold_until(current):
@@ -2073,11 +2771,16 @@ class AutoSwitchEngine:
             # values. Computed once, the bar answered from a snapshot the
             # ranking had already thrown away — `left=20 active=30` bars,
             # `left=90 active=10` releases, and phase 2 is where that flips.
+            # Real numbers on both sides: the departure snapshot is real, and
+            # an active projected to 99.99 would be beaten by anything, which
+            # is the flap this bar is here for.
+            real = kw["real_usage"]
+            real_room = _headroom_by_account(real, self._models)
             recovered = self._left_account_recovered(
                 state,
-                kw["usage"],
-                kw["headroom"],
-                kw["active_headroom"],
+                real,
+                real_room,
+                real_room.get(kw["current"]),
                 kw["settings"],
                 kw["now"],
                 kw["current"],
@@ -2086,14 +2789,31 @@ class AutoSwitchEngine:
             no_return = self._no_return_account(
                 trigger,
                 state,
-                kw["headroom"],
-                kw["active_headroom"],
+                real_room,
+                real_room.get(kw["current"]),
                 recovered,
                 kw["settings"],
                 kw["current"],
                 thresholds=kw["thresholds"],
-                usage=kw["usage"],
+                usage=real,
             )
+            # Window capacity: we left an at-risk account because its 5h
+            # window was spent. Once that window has rolled over (it
+            # `recovered`), going back is a new window, not a flip; barred,
+            # a third account with a sooner reset would win first and cost
+            # an extra switch.
+            capacity = kw.get("capacity")
+            if (
+                no_return is not None
+                and capacity is not None
+                and recovered
+                and wcap.pulls(capacity.get(no_return))
+            ):
+                no_return = None
+            # Nor at the last chance before the wall: at-limit, which skips the
+            # bar by design, would take this same move one tick later.
+            if self._burn_last_chance:
+                no_return = None
             ranked = self._rank_candidates(no_return=no_return, **kw)
             if no_return is not None and not ranked[0] and recovered:
                 unbarred = self._rank_candidates(no_return=None, **kw)
@@ -2161,15 +2881,25 @@ class AutoSwitchEngine:
             settings=settings,
             now=decided_now,
             thresholds=thresholds,
+            capacity=cap_map if capacity_rule else None,
+            real_usage=real_usage,
         )
 
         if (
-            trigger in ("consume-first", "policy-limit", *_VOLUNTARY_POLICY_TRIGGERS)
+            (
+                trigger
+                in ("consume-first", "policy-limit", *_VOLUNTARY_POLICY_TRIGGERS)
+                or (trigger == "proactive" and not self._collect_escalated)
+            )
             and ordered
         ):
             # The personal-policy triggers take the same two-phase commit:
             # personal limits sit far below the global escalation band, so
             # their provisional pick can ride equally stale candidate rows.
+            # So does a proactive departure on a burn or spread line far below
+            # the band (inside it, the collector just fetched every row). Unlike
+            # consume-first it has no per-target freshness gate below: a burn
+            # escape must not hold on a stale row.
             # Two-phase commit: the provisional pick may have ridden a
             # snapshot up to CANDIDATE_MAX_INTERVAL_S stale — consume-first
             # decides below the threshold, where the collector only escalates
@@ -2185,9 +2915,62 @@ class AutoSwitchEngine:
                 fetch={current, *candidates}
             )
             usage = {num: entry.decision_value() for num, entry in entries.items()}
-            headroom = _headroom_by_account(usage, self._models)
+            real_usage = usage
+            real_headroom = _headroom_by_account(usage, self._models)
+            headroom = real_headroom
             active_headroom = headroom.get(current)
             decided_now = self.clock()
+            if capacity_rule:
+                cap_map = self._capacity_snapshot(
+                    usage, thresholds, settings, risk_flags, decided_now
+                )
+            if (
+                trigger == "proactive"
+                and active_headroom is not None
+                and active_headroom <= 0
+            ):
+                # Already at the wall on the fresh reading: that is the escape,
+                # and the next tick is a minute too late for it.
+                trigger = "at-limit"
+                escaping = True
+            # The same lowered lines on the fresh numbers (no new learning).
+            if not escaping:
+                usage = self._apply_dynamic_lines(
+                    current, entries, usage, policy, thresholds, settings,
+                    risk_flags, quarantined, learn=False, now=decided_now,
+                )
+            headroom = _headroom_by_account(usage, self._models)
+            active_headroom = headroom.get(current)
+            if trigger == "proactive" and active_headroom is not None:
+                # The fresh numbers can raise the line (a spread round moves on
+                # when the account holding it turns out to be spent), and then
+                # there is nothing to leave for: a better target alone must
+                # not move the whole session.
+                if active_policy is not None:
+                    still_over = self._policy_statuses(
+                        policy, [current], usage, thresholds
+                    )[current].blocked
+                    below_detail = f"personal policy: {active_policy.summary()}"
+                else:
+                    binding = self._binding(
+                        usage.get(current), settings, thresholds[current]
+                    )
+                    still_over = binding is None or binding.over
+                    below_detail = _below_line_detail(
+                        binding, active_headroom, thresholds[current]
+                    )
+                if not still_over:
+                    self._emit(
+                        NoSwitchEvent(
+                            reason=(
+                                "below-personal-limit"
+                                if active_policy is not None
+                                else "below-threshold"
+                            ),
+                            detail=below_detail,
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
             ordered, any_known, active_reset_ts = _rank_tiered(
                 trigger=trigger,
                 consume_first=consume_first,
@@ -2198,6 +2981,8 @@ class AutoSwitchEngine:
                 settings=settings,
                 now=decided_now,
                 thresholds=thresholds,
+                capacity=cap_map if capacity_rule else None,
+                real_usage=real_usage,
             )
 
         if (
@@ -2264,6 +3049,22 @@ class AutoSwitchEngine:
                 # Below the threshold and healthy: staying put is a correct
                 # outcome, never a block. Distinguish *why* nothing qualified
                 # so an opted-in user can see the strategy working (or inert).
+                held = cap_map.get(current) if capacity_rule else None
+                if wcap.holds(held):
+                    c = held.capacity
+                    hours = max(0.0, (c.resets_at7 - decided_now) / 3600.0)
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="consuming-at-risk",
+                            detail=(
+                                f"#{current} weekly quota at risk: about "
+                                f"{c.usable7:.0f}% usable before its 7d reset "
+                                f"in {hours:.1f}h, about {c.expiring7:.0f}% "
+                                "will expire"
+                            ),
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
                 if active_reset_ts is None:
                     # The strictly-sooner filter skips every candidate when the
                     # active account's weekly reset is unknown — without this
@@ -2286,7 +3087,12 @@ class AutoSwitchEngine:
                 self._emit(
                     NoSwitchEvent(
                         reason="already-consuming-soonest",
-                        detail="no sooner-resetting account with room to spare",
+                        detail=(
+                            "no sooner-resetting or at-risk account with room "
+                            "to spare"
+                            if capacity_rule
+                            else "no sooner-resetting account with room to spare"
+                        ),
                     )
                 )
                 return TickOutcome.NO_ACTION
@@ -2301,6 +3107,14 @@ class AutoSwitchEngine:
                 h is not None and h <= 0 for h in candidate_headrooms
             )
             if not truly_exhausted:
+                if trigger == "proactive" and self._burn_escape:
+                    # Staying with the wall in reach: a newer reading is what
+                    # can open a target (the gain is judged on the active's
+                    # room) or reach the real line, so do not wait for the plan.
+                    self._bring_poll_forward(
+                        current, entries.get(current), decided_now
+                    )
+                    self._save_burn_state(decided_now)
                 self._emit(
                     NoSwitchEvent(
                         reason="no-qualifying-candidate",
@@ -2332,9 +3146,10 @@ class AutoSwitchEngine:
         # SAME `usage`/`headroom` the ranking just decided on — for
         # consume-first that is the phase-2 refetch, not the stale one.
         left_snapshot = (
-            active_headroom,
+            # Real numbers: this is stored and later compared with real ones.
+            real_headroom.get(current),
             _binding_recovery_ts(
-                usage.get(current),
+                real_usage.get(current),
                 self._models,
                 decided_now,
                 threshold=thresholds[current],
@@ -2342,6 +3157,11 @@ class AutoSwitchEngine:
                 scale=settings.threshold,
             ),
         )
+        def capacity_note(num: str) -> dict | None:
+            # The rule chose this target: its weekly quota is at risk.
+            ac = cap_map.get(num) if capacity_rule else None
+            return _capacity_note(ac.capacity) if wcap.pulls(ac) else None
+
         transient_failure = False
         systemic = ""
         for num in ordered:
@@ -2369,7 +3189,8 @@ class AutoSwitchEngine:
                 # Dry-run stops at the decision: no token refresh, no
                 # quarantine writes — freshening is a mutation.
                 return self._perform_noting_reserve(
-                    num, email, trigger, left_snapshot, policy, usage
+                    num, email, trigger, left_snapshot, policy, usage,
+                    capacity_note=capacity_note(num),
                 )
             status = self._freshen_target(num, email)
             if status == "identity-conflict":
@@ -2402,7 +3223,8 @@ class AutoSwitchEngine:
             if status == "skip-live-session":
                 continue
             return self._perform_noting_reserve(
-                num, email, trigger, left_snapshot, policy, usage
+                num, email, trigger, left_snapshot, policy, usage,
+                capacity_note=capacity_note(num),
             )
 
         if systemic or transient_failure:
@@ -2426,9 +3248,13 @@ class AutoSwitchEngine:
         left: tuple[float | None, float],
         policy: PolicyTable,
         usage: dict[str, dict | str | None],
+        *,
+        capacity_note: dict | None = None,
     ) -> TickOutcome:
         """``_perform``, plus a notice when the target is a reserve account."""
-        outcome = self._perform(number, email, trigger, left)
+        outcome = self._perform(
+            number, email, trigger, left, capacity_note=capacity_note
+        )
         if outcome is TickOutcome.SWITCHED and policy:
             # Only the reserve flag is read here, so the lines do not matter.
             target = self._policy_statuses(
@@ -2877,6 +3703,12 @@ class AutoSwitchEngine:
         # for every account, so a caller without per-account context behaves
         # exactly as this function did before per-account thresholds existed.
         thresholds: Mapping[str, float] | None = None,
+        # consume-first window capacity per account (window_capacity.py);
+        # None = soonest weekly reset only, exactly as before the rule.
+        capacity: Mapping[str, AccountCapacity] | None = None,
+        # The readings before any line lowering. Whether the whole fleet is
+        # above its lines, and the regime that follows, is about real room.
+        real_usage: dict[str, dict | str | None] | None = None,
     ) -> tuple[list[str], bool, float | None]:
         """Filter and rank OAuth candidates for this tick's trigger.
 
@@ -2884,6 +3716,12 @@ class AutoSwitchEngine:
         no state writes — so the consume-first two-phase commit can run it
         twice per tick: on the stored snapshot to decide provisionally, then
         on the escalated refetch to re-verify before switching.
+
+        With ``capacity`` (consume-first, autoswitch.windowCapacity on), an
+        account whose weekly quota would expire unused qualifies for a
+        below-threshold move and sorts first
+        (``window_capacity.consume_first_qualifies`` /
+        ``capacity_sort_key``); the all-above regime ignores it.
         """
         if thresholds is None:
             thresholds = ThresholdMap({}, settings.threshold)
@@ -2924,6 +3762,29 @@ class AutoSwitchEngine:
             {num: (b.over if b is not None else None) for num, b in bindings.items()},
             active_binding.over if active_binding is not None else None,
         )
+        if all_above and real_usage is not None and real_usage is not usage:
+            real_bindings = {
+                num: self._binding(real_usage.get(num), settings, thresholds[num])
+                for num in (*oauth_candidates, current)
+            }
+            real_active = real_bindings[current]
+            all_above = _every_account_above_threshold(
+                oauth_candidates,
+                {n: (b.over if b is not None else None) for n, b in real_bindings.items()},
+                real_active.over if real_active is not None else None,
+            )
+            if all_above:
+                # Truly nothing below a line: choose on the real numbers.
+                usage = real_usage
+                headroom = _headroom_by_account(usage, self._models)
+                active_headroom = headroom.get(current)
+                bindings = real_bindings
+                active_binding = real_active
+                active_lh = (
+                    active_binding.line_headroom
+                    if active_binding is not None
+                    else active_headroom
+                )
         # "Is anything worth having?" — the most headroom any candidate with a
         # READABLE row offers. Two exclusions and no others:
         #
@@ -3056,12 +3917,23 @@ class AutoSwitchEngine:
                     # only move to accounts whose weekly window resets sooner
                     # than the active one (above the threshold we must move, so
                     # any healthy account qualifies and the sort picks soonest).
-                    if trigger == "consume-first" and (
-                        reset_ts is None
-                        or active_reset_ts is None
-                        or reset_ts >= active_reset_ts
-                    ):
-                        continue
+                    if trigger == "consume-first":
+                        if capacity is not None:
+                            # Window capacity: an at-risk account goes
+                            # first, an at-risk active with room holds.
+                            if not wcap.consume_first_qualifies(
+                                capacity.get(num),
+                                capacity.get(current),
+                                reset_ts,
+                                active_reset_ts,
+                            ):
+                                continue
+                        elif (
+                            reset_ts is None
+                            or active_reset_ts is None
+                            or reset_ts >= active_reset_ts
+                        ):
+                            continue
                 elif active_headroom is not None:
                     # best: the candidate must beat the active account by the
                     # full hysteresis margin (a one-way move like 99%→89%
@@ -3096,6 +3968,10 @@ class AutoSwitchEngine:
                 key: tuple = (
                     (0, recovery_ts, -h) if by_recovery else (1, -h, recovery_ts)
                 )
+            elif consume_first and capacity is not None:
+                # At-risk accounts with room first (soonest expiring 5h
+                # window, then soonest 7d reset); then the key below.
+                key = wcap.capacity_sort_key(capacity.get(num), reset_ts, lh)
             elif consume_first:
                 # Soonest weekly reset first (unknown resets sort last), most
                 # policy headroom breaks ties, then sequence order.
@@ -3129,12 +4005,13 @@ class AutoSwitchEngine:
         active account's windows within ``ESCALATION_MARGIN_PCT`` of its own
         switch line, or active usage unknown (failover must not run on stale
         candidate data).
-        At-limit, proactive, and ordinary unknown-usage failover selection
-        never runs on the pre-escalation snapshot — those triggers imply the
-        escalation condition (the deliberate exception: an owned-and-expired
-        active is excluded above, so a post-idle-hold failover can run
-        without escalating). The consume-first trigger can fire outside the
-        escalation band, so it instead decides *provisionally* on the stored
+        At-limit and ordinary unknown-usage failover selection never runs on
+        the pre-escalation snapshot — those triggers imply the escalation
+        condition (the deliberate exception: an owned-and-expired active is
+        excluded above, so a post-idle-hold failover can run without
+        escalating). The consume-first trigger can fire outside the
+        escalation band, and so can proactive on a lowered burn or spread
+        line, so they instead decide *provisionally* on the stored
         snapshot and, only when a switch would fire, re-runs an escalated
         collection and re-verifies the choice in ``_tick_inner`` (two-phase
         commit), plus a per-target ``UsageEntry.fresh`` gate before
@@ -3152,6 +4029,9 @@ class AutoSwitchEngine:
         decision values and ``headroom`` the derived headroom per account.
         """
         now = self.clock()
+        # The tick's collection time: window capacity is computed against it
+        # (one clock read per tick decision, see `_update_window_capacity`).
+        self._collected_at = now
         # Quarantined accounts can never be switch targets, so spending the
         # single alternate poll slot (or an escalation fetch) on one is wasted.
         candidates = [
@@ -3236,6 +4116,7 @@ class AutoSwitchEngine:
             (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
             or (active_headroom is not None and near_a_line)
         )
+        self._collect_escalated = escalate
         if escalate:
             escalation_fetch = {current, *candidates}
             # Escalation may beat ordinary candidate plans to obtain a fresh
@@ -3272,6 +4153,8 @@ class AutoSwitchEngine:
         email: str,
         trigger: str,
         left: tuple[float | None, float],
+        *,
+        capacity_note: dict | None = None,
     ) -> TickOutcome:
         if self.dry_run:
             current = self.switcher.current_account_number()
@@ -3283,6 +4166,7 @@ class AutoSwitchEngine:
                     to_ref=_ref(number, email),
                     dry_run=True,
                     to_label=self._account_label(number),
+                    capacity=capacity_note,
                 )
             )
             return TickOutcome.SWITCHED
@@ -3295,7 +4179,11 @@ class AutoSwitchEngine:
         # state lock.
         with self._state_lock():
             state = self._read_state()
-            if trigger in _COOLDOWN_TRIGGERS and self._in_cooldown(state):
+            if (
+                trigger in _COOLDOWN_TRIGGERS
+                and not (trigger == "proactive" and self._burn_escape)
+                and self._in_cooldown(state)
+            ):
                 self._emit(NoSwitchEvent(reason="cooldown"))
                 return TickOutcome.NO_ACTION
             # The user may have switched by hand since this tick decided:
@@ -3362,6 +4250,7 @@ class AutoSwitchEngine:
                 to_ref=result.get("to"),
                 warnings=result.get("warnings", []),
                 to_label=self._account_label(number),
+                capacity=capacity_note,
             )
         )
         return TickOutcome.SWITCHED
@@ -3512,7 +4401,9 @@ class AutoSwitchEngine:
                 f"#{event.from_ref.get('number')}" if event.from_ref else "(none)"
             )
             dst = f"#{event.to_ref.get('number')}" if event.to_ref else "?"
-            rec["detail"] = f"{src} -> {dst}"
+            rec["detail"] = f"{src} -> {dst}" + (
+                " (weekly quota at risk)" if event.capacity is not None else ""
+            )
             if event.to_ref:
                 rec["active"] = str(event.to_ref.get("number"))
         elif isinstance(event, NoSwitchEvent):
@@ -3561,6 +4452,8 @@ class AutoSwitchEngine:
             "detail": rec.get("detail", ""),
             "active": rec.get("active"),
             "paused": self._paused_until is not None,
+            # The active account's effective line and why (numbers only).
+            "effectiveLine": dict(self._line_info) or None,
             "settings": {
                 "threshold": s.threshold,
                 "weeklyThreshold": s.weekly_threshold,
@@ -3569,6 +4462,9 @@ class AutoSwitchEngine:
                 "hysteresisPct": s.hysteresis_pct,
                 "strategy": s.strategy,
                 "reserveMode": s.reserve_mode,
+                "windowCapacity": s.window_capacity,
+                "burnRateLine": s.burn_rate_line,
+                "spreadSteps": s.spread_steps,
                 "includeApiKeyAccounts": s.include_api_key_accounts,
                 "unhealthyTicks": s.unhealthy_ticks,
                 "model": s.model,

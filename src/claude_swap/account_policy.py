@@ -521,6 +521,18 @@ def paced_7d_limit(
     return min(limit, LIMIT_MAX), day
 
 
+def paced_final_limit(policy: AccountPolicy | None) -> float | None:
+    """The 7d limit a ``daily7d`` pace reaches on day 7 (capped at max7d):
+    the weekly line at the reset. None without a pace."""
+    if policy is None or policy.daily_7d is None:
+        return None
+    return min(
+        policy.daily_7d * 7,
+        policy.max_7d if policy.max_7d is not None else LIMIT_MAX,
+        LIMIT_MAX,
+    )
+
+
 def evaluate_account_policy(
     policy: AccountPolicy | None,
     usage: dict | str | None,

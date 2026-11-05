@@ -1871,3 +1871,58 @@ class TestAdopt:
         store.adopt({"2": (USAGE, 0.0)}, IDENT)
         row = json.loads(store.path.read_text(encoding="utf-8"))["accounts"]["2"]
         assert (row["email"], row["organizationUuid"]) == IDENT["2"]
+
+
+class TestMergedReading:
+    """A status-line reading on a polled slot renews only 5h and 7d."""
+
+    SCOPED = {
+        **USAGE,
+        "scoped": [{"name": "Fable", "pct": 60.0, "resets_at": None}],
+    }
+    READING = {"five_hour": {"pct": 30.0}, "seven_day": {"pct": 11.0}}
+
+    def _polled_then_read(self, store, clock, age_s=200.0):
+        store.record({"1": FetchRecord(usage=self.SCOPED)}, IDENT)
+        clock.advance(age_s)
+        return store.adopt(
+            {"1": (self.READING, 0.0)}, IDENT, merge_windows=True
+        )
+
+    def test_on_demand_collectors_keep_polling(self, store, clock):
+        assert self._polled_then_read(store, clock) == {"1"}
+        assert store.entries(IDENT)["1"].age_s == 0.0
+        # The reading is seconds old, what stayed of the last poll is not.
+        assert store.reserve(["1"], IDENT, respect_plans=True).keys() == {"1"}
+
+    def test_a_reading_inside_the_ttl_does_not_force_a_poll(self, store, clock):
+        self._polled_then_read(store, clock, age_s=SERVE_TTL_S / 2)
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+
+    def test_readings_do_not_renew_the_poll_time(self, store, clock):
+        self._polled_then_read(store, clock)
+        clock.advance(30.0)
+        store.adopt({"1": (self.READING, 0.0)}, IDENT, merge_windows=True)
+        models = ("Fable",)
+        assert store.entries(IDENT, models)["1"].age_s == 230.0
+
+    def test_a_caller_gated_on_scoped_windows_sees_their_age(self, store, clock):
+        self._polled_then_read(store, clock, age_s=TRUST_MAX_AGE_S + 60.0)
+        entry = store.entries(IDENT, ("Fable",))["1"]
+        assert entry.age_s == TRUST_MAX_AGE_S + 60.0
+        assert entry.fetched_at == clock.now  # the burn line's sample time
+        assert entry.decision_value() is None
+        # Gated on 5h and 7d only: all of that was just measured.
+        assert store.entries(IDENT)["1"].decision_value()["five_hour"]["pct"] == 30.0
+        # A model this account reports no window for changes nothing.
+        assert store.entries(IDENT, ("Opus",))["1"].age_s == 0.0
+
+    def test_a_full_reading_ends_it(self, store, clock):
+        self._polled_then_read(store, clock)
+        store.record({"1": FetchRecord(usage=self.SCOPED)}, IDENT)
+        assert store.reserve(["1"], IDENT, respect_plans=True) == {}
+        self._polled_then_read(store, clock)
+        clock.advance(1.0)
+        store.adopt({"1": (self.SCOPED, 0.0)}, IDENT)  # import-usage: whole
+        clock.advance(1.0)
+        assert store.entries(IDENT, ("Fable",))["1"].age_s == 1.0
