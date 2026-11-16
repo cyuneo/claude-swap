@@ -6703,7 +6703,8 @@ class ClaudeAccountSwitcher:
         - ``"own-bytes"``      — byte-identical to the slot's stored backup;
           nothing changed, nothing to capture.
         - ``"own-family"``     — same refresh-token lineage (access token
-          rotated); back up normally.
+          rotated), or the slot's own setup-token with different composed
+          shared fields; back up normally.
         - ``"own-rotated"``    — full rotation, but the profile endpoint
           resolved the live token to this slot's identity; back up normally
           (the live→backup re-sync that keeps slots alive across Claude
@@ -6736,6 +6737,11 @@ class ClaudeAccountSwitcher:
           fail-open backup poison the slot with bytes we have already
           proven foreign (this switch may BE the repair that verdict
           triggered).
+        - ``"unattributed"``   — the identity oracle was silent, but the
+          live credential has no refresh token (setup-token), differs from
+          the slot's stored login and is held by no other slot: it cannot be
+          this slot's rotation. Preserved in a safety copy, never written.
+          (Held by another slot instead → ``"foreign-synced"``.)
         - ``"unresolved"``     — mismatch and identity could not be
           established (offline, endpoint failure, malformed response, no
           access token in the blob, bytes moved since the pre-lock read) —
@@ -6756,6 +6762,23 @@ class ClaudeAccountSwitcher:
         ):
             return ("own-family", None)
         live_oauth = oauth.extract_oauth_data(original_creds)
+        live_at = (
+            oauth.access_token_fingerprint(original_creds)
+            if live_oauth is not None and not live_oauth.get("refreshToken")
+            else None
+        )
+        if backup and live_at:
+            # A setup-token never rotates, but activation composes the live
+            # shared MCP fields into it, so the full-content fingerprint of
+            # a slot's own setup-token drifts. Same access token, neither
+            # side carrying a refresh token → still this slot's credential.
+            backup_oauth = oauth.extract_oauth_data(backup)
+            if (
+                backup_oauth is not None
+                and not backup_oauth.get("refreshToken")
+                and oauth.access_token_fingerprint(backup) == live_at
+            ):
+                return ("own-family", None)
         if live_oauth is not None and not (
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
         ):
@@ -6769,7 +6792,9 @@ class ClaudeAccountSwitcher:
                 )
             ) is False:
                 return ("known-foreign", None)
-            return ("unresolved", None)
+            return self._refine_unresolved(
+                current_account, backup, live_at, data
+            )
         r_email = resolved.get("email") or ""
         r_org = resolved.get("organizationUuid") or ""
         r_uuid = (resolved.get("uuid") or "").strip()
@@ -6815,7 +6840,9 @@ class ClaudeAccountSwitcher:
             # any other oracle degradation, not preserve-and-skip.
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
-            return ("unresolved", None)
+            return self._refine_unresolved(
+                current_account, backup, live_at, data
+            )
         # A cross-slot attribution must be uuid-positive: an email+org match
         # against a slot with no recorded uuid (add-token placeholder) is not
         # evidence enough to name that slot in user output — treat as alien.
@@ -6833,6 +6860,37 @@ class ClaudeAccountSwitcher:
         ):
             return ("foreign-synced", slot)
         return ("foreign", slot)
+
+    def _refine_unresolved(
+        self,
+        current_account: str,
+        backup: str | None,
+        live_at: str | None,
+        data: dict,
+    ) -> tuple[str, str | None]:
+        """Offline evidence that still rules out the fail-open backup.
+
+        The fail-open exists for the outgoing slot's own refresh-token
+        rotation, so a live credential *with* a refresh token keeps it
+        unchanged. One without (a setup-token: ``live_at`` is its access
+        token's fingerprint) never rotates, so it cannot be this slot's
+        rotation: either another slot's stored backup already holds it
+        ("foreign-synced": nothing to preserve, nothing written), or it
+        differs from this slot's stored login and is preserved instead of
+        written ("unattributed"). Writing it used to replace a real login's
+        only refresh token with the setup-token.
+        """
+        if not live_at:
+            return ("unresolved", None)
+        for num, acct in data.get("accounts", {}).items():
+            if num == current_account:
+                continue
+            other = self._read_account_credentials(num, acct.get("email", ""))
+            if other and oauth.access_token_fingerprint(other) == live_at:
+                return ("foreign-synced", num)
+        if backup:
+            return ("unattributed", None)
+        return ("unresolved", None)
 
     def _stash_live_credential(
         self,
@@ -7386,7 +7444,9 @@ class ClaudeAccountSwitcher:
                     current_account, current_email, original_creds,
                     provenance, data,
                 )
-                if kind in ("foreign", "alien", "known-foreign"):
+                if kind in (
+                    "foreign", "alien", "known-foreign", "unattributed",
+                ):
                     # Positively not this slot's bytes: never into a slot;
                     # never silently destroyed. The safety copy (which raises
                     # on failure, aborting before the live store is
@@ -7411,6 +7471,15 @@ class ClaudeAccountSwitcher:
                             f"written into Account-{current_account}. If the "
                             "owning account later cannot authenticate, log "
                             "in as it and run: cswap add"
+                        )
+                    elif kind == "unattributed":
+                        msg = (
+                            "The live credential is a setup-token (it has no "
+                            "refresh token) that differs from Account-"
+                            f"{current_account}'s stored login and is held "
+                            "by no other account. It was preserved and not "
+                            f"written into Account-{current_account} "
+                            "(see: cswap unclaimed)."
                         )
                     else:
                         msg = (

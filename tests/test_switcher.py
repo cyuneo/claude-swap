@@ -7690,6 +7690,167 @@ class TestProvenanceGuard:
         assert switcher.list_unclaimed_credentials() == {}
         assert op["warnings"] == []
 
+    # -- setup-tokens: offline evidence still rules out the fail-open -----
+
+    _SETUP = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-setup", "scopes": ["user:inference"],
+    }})
+    _SETUP_MCP = json.dumps({
+        "claudeAiOauth": {
+            "accessToken": "sk-ant-oat01-setup", "scopes": ["user:inference"],
+        },
+        "mcpOAuth": {"srv": {"accessToken": "mcp-1"}},
+    })
+
+    def _switch_with_live(self, switcher, creds_store, configs_store, creds):
+        live_state = {"creds": creds}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            # The setup-token's user:inference scope cannot read the profile
+            # endpoint, so the identity oracle is silent.
+            return self._run_switch(switcher, resolver=None), live_state
+        finally:
+            for p in patches:
+                p.stop()
+
+    def test_setup_token_held_by_another_slot_not_written_into_real_login(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The field incident: the outgoing slot holds a real login, the
+        live store a setup-token another slot already holds (with composed
+        MCP fields, so the bytes differ). The fail-open used to write the
+        setup-token over the slot's only refresh token."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        creds_store[("2", "account2@example.com")] = self._SETUP
+        op, live_state = self._switch_with_live(
+            switcher, creds_store, configs_store, self._SETUP_MCP,
+        )
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("2", "account2@example.com")] == self._SETUP
+        assert switcher.list_unclaimed_credentials() == {}
+        assert any("Account-2's stored backup" in w for w in op["warnings"])
+        # The switch itself completed.
+        assert json.loads(live_state["creds"])["claudeAiOauth"][
+            "accessToken"] == "sk-ant-oat01-setup"
+
+    def test_setup_token_held_by_no_slot_is_stashed_not_written(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        op, live_state = self._switch_with_live(
+            switcher, creds_store, configs_store, self._SETUP,
+        )
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        stash = switcher.list_unclaimed_credentials()
+        assert [e["reason"] for e in stash.values()] == ["unattributed"]
+        assert any("setup-token" in w and "Account-1" in w
+                   for w in op["warnings"])
+        assert json.loads(live_state["creds"])["claudeAiOauth"][
+            "accessToken"] == "sk-stale-2"
+
+    def test_setup_token_slot_leaving_with_composed_fields_is_own(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A genuine setup-token slot whose live copy gained shared MCP
+        fields is still its own credential — even when another slot holds
+        the same token (own match runs before the cross-slot scan)."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._SETUP
+        creds_store[("2", "account2@example.com")] = self._SETUP
+        op, _ = self._switch_with_live(
+            switcher, creds_store, configs_store, self._SETUP_MCP,
+        )
+        assert creds_store[("1", "test@example.com")] == self._SETUP_MCP
+        assert configs_store.get(("1", "test@example.com"))
+        assert op["warnings"] == []
+        assert switcher.list_unclaimed_credentials() == {}
+
+    def test_refresh_token_lineage_held_by_another_slot_still_fails_open(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The cross-slot scan is for setup-tokens only: a credential with
+        a refresh token keeps the rotation fail-open unchanged."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        lineage = creds_store[("2", "account2@example.com")]
+        op, _ = self._switch_with_live(
+            switcher, creds_store, configs_store, lineage,
+        )
+        assert creds_store[("1", "test@example.com")] == lineage
+        assert switcher.list_unclaimed_credentials() == {}
+        assert op["warnings"] == []
+
+    def test_setup_token_with_unreadable_other_backup_is_stashed(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A slot whose backup cannot be read is skipped by the scan; that
+        only moves the result toward the safety copy, never a write."""
+        sample_sequence_data["accounts"]["3"] = {
+            "email": "account3@example.com", "uuid": "uuid-3",
+        }
+        sample_sequence_data["sequence"].append(3)
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        # Account-3 holds the token, but its read comes back "" — what an
+        # unreadable Keychain item returns.
+        op, _ = self._switch_with_live(
+            switcher, creds_store, configs_store, self._SETUP,
+        )
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert len(switcher.list_unclaimed_credentials()) == 1
+
+    def test_non_oauth_live_credential_still_fails_open(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        op, _ = self._switch_with_live(
+            switcher, creds_store, configs_store, "sk-ant-api03-example",
+        )
+        assert creds_store[("1", "test@example.com")] == "sk-ant-api03-example"
+        assert switcher.list_unclaimed_credentials() == {}
+        assert op["warnings"] == []
+
+    def test_partial_identity_with_setup_token_held_elsewhere_is_foreign_synced(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The partial-identity "unresolved" exit gets the same refinement."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        data = switcher._get_sequence_data()
+        stores = {
+            "1": self._A1_BACKUP, "2": self._SETUP,
+        }
+        with patch.object(
+            switcher, "_read_account_credentials",
+            side_effect=lambda num, email: stores.get(str(num), ""),
+        ):
+            kind, foreign_slot = switcher._classify_outgoing_credential(
+                "1", "test@example.com", self._SETUP_MCP,
+                {"live": self._SETUP_MCP,
+                 "resolved": {"uuid": "uuid-nobody", "email": None,
+                              "organizationUuid": None}},
+                data,
+            )
+        assert (kind, foreign_slot) == ("foreign-synced", "2")
+
 
 class TestSelfSwitchProvenance:
     """The already-active short-circuits must not hide a diverged live login."""
