@@ -929,6 +929,11 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             ),
             "capacity": capacity,
         })
+        # Additive, absent when false (same as the --list --json rows).
+        if usage.setup_token:
+            rows[-1]["setupToken"] = True
+        if usage.setup_token_mismatch:
+            rows[-1]["setupTokenMismatch"] = True
     for identity, policy in table.policies.items():
         if identity not in seen:
             rows.append({

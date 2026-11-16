@@ -320,6 +320,8 @@ def account_row(
     disabled: bool = False,
     policy: AccountPolicy = AccountPolicy(),
     login_expires_at: str | None = None,
+    setup_token: bool = False,
+    setup_token_mismatch: bool = False,
 ) -> dict:
     """A full account row for ``--list``. ``backoff_until`` is the live
     backoff only; a lapsed one is the caller's to withhold."""
@@ -350,6 +352,13 @@ def account_row(
     # ``relogin_required`` that follows; absent when the login carries none.
     if login_expires_at:
         row["loginExpiresAt"] = login_expires_at
+    # Additive fields, absent when false: the slot stores a setup-token (its
+    # usage is never polled), and — for a slot recorded as a login — that the
+    # setup-token replaced that login, which a re-add repairs.
+    if setup_token:
+        row["setupToken"] = True
+    if setup_token_mismatch:
+        row["setupTokenMismatch"] = True
     if usage is not None:
         row.update(usage_freshness_fields(usage_fetched_at, usage_age_s))
     else:

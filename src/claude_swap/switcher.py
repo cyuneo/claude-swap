@@ -101,6 +101,7 @@ from claude_swap.autoswitch_files import (
 # Sentinel for ``_perform_switch``'s hook command: read it from settings.json.
 _HOOK_FROM_SETTINGS = object()
 from claude_swap.usage_store import (
+    TRUST_MAX_AGE_S,
     FetchRecord,
     UsageEntry,
     UsageStore,
@@ -118,6 +119,41 @@ KEYRING_SERVICE = "claude-code"
 # Setup-tokens are inference-only server-side; wider scopes trigger 403s
 # on profile endpoints. Matches Claude Code's CLAUDE_CODE_OAUTH_TOKEN path.
 SETUP_TOKEN_SCOPES = ("user:inference",)
+# What add-token wrote before 2244ee9 narrowed it (Claude Code's login scopes).
+_LEGACY_SETUP_TOKEN_SCOPES = (
+    "user:profile",
+    "user:inference",
+    "user:sessions:claude_code",
+)
+
+
+def is_setup_token_credential(creds: str | None) -> bool:
+    """Whether a stored credential has the shape ``add-token`` writes.
+
+    That is an access token with no refresh token, no ``expiresAt``, and a
+    ``scopes`` list add-token wrote: SETUP_TOKEN_SCOPES, or the three login
+    scopes it wrote before 2244ee9. A Claude Code login always records a
+    refresh token and an expiry, so judged by shape, never by the slot's
+    email (an overwritten login keeps its real one). The scopes list is
+    required so that a bare ``{"accessToken": ...}`` blob, which says
+    nothing about what it is, keeps being treated as a login; add-token
+    payloads from before 928fd6f carried no scopes and stay polled. Key
+    presence only; no token value is read out or logged.
+    """
+    if not creds or looks_like_api_key(creds):
+        return False
+    data = oauth.extract_oauth_data(creds)
+    if not data or not data.get("accessToken"):
+        return False
+    if data.get("refreshToken") or data.get("expiresAt") is not None:
+        return False
+    scopes = data.get("scopes")
+    if not isinstance(scopes, list) or not scopes:
+        return False
+    return (
+        set(scopes) <= set(SETUP_TOKEN_SCOPES)
+        or tuple(scopes) == _LEGACY_SETUP_TOKEN_SCOPES
+    )
 
 # Delay between successive usage-request launches in one collect pass, so N
 # accounts never burst the shared usage endpoint from one IP in the same
@@ -264,6 +300,13 @@ def _usage_entry_lines(entry: UsageEntry) -> list[str]:
             f"{dimmed('└' if j == len(lines) - 1 else '├')} {muted(line)}"
             for j, line in enumerate(lines)
         ]
+    if entry.setup_token:
+        # Never polled (see ``_collect_usage_entries``), so there is no
+        # fetch error to show, only where a reading would come from.
+        return [dimmed(
+            "setup-token — usage not polled; readings come only from "
+            "the status line (cswap observe-usage)"
+        )]
     detail = "usage unavailable"
     if entry.last_error:
         detail += f" ({ERROR_NOTES.get(entry.last_error, entry.last_error)})"
@@ -5247,10 +5290,24 @@ class ClaudeAccountSwitcher:
                     [num], {num: identities[num]}
                 )
                 entries = store.entries(identities, models)
+        # Setup-tokens are inference-only: the usage endpoint answers 403
+        # every time, so polling them only spends the shared request budget.
+        # Judged by the credential a fetch would send (the LIVE one for the
+        # active slot, the backup otherwise; an idle slot's live session is
+        # not consulted), never by the email: an overwritten login keeps its
+        # real one. No sentinel — it would outrank the observe-usage
+        # readings that are these slots' only usage source.
+        setup_tokens = {
+            num
+            for num, info in info_by_num.items()
+            if num not in sentinels and is_setup_token_credential(info[5])
+        }
         requested = [
             num
             for num in info_by_num
-            if num not in sentinels and (fetch is None or num in fetch)
+            if num not in sentinels
+            and num not in setup_tokens
+            and (fetch is None or num in fetch)
         ]
         if fetch is None:
             # Repair reset-parked plans written by releases that stopped
@@ -5321,10 +5378,52 @@ class ClaudeAccountSwitcher:
                 ):
                     sentinels[num] = USAGE_RELOGIN_REQUIRED
 
-        return {
-            num: with_sentinel(entries[num], sentinels.get(num))
-            for num in info_by_num
-        }
+        out: dict[str, UsageEntry] = {}
+        for num in info_by_num:
+            entry = entries[num]
+            if num in setup_tokens:
+                # The 403 loop used to keep an observed reading
+                # decision-trusted (failure state) up to TRUST_MAX_AGE_S and
+                # kept its http-403 on display; without polling, extend the
+                # trust the same way and drop the error, which no longer
+                # describes anything this pass did.
+                entry = dataclasses.replace(
+                    entry,
+                    setup_token=True,
+                    setup_token_mismatch=self._setup_token_replaced_login(
+                        info_by_num[num]
+                    ),
+                    last_error=None,
+                    backoff_until=None,
+                    trust_extended=entry.trust_extended or (
+                        entry.age_s is not None
+                        and entry.age_s <= TRUST_MAX_AGE_S
+                    ),
+                )
+            out[num] = with_sentinel(entry, sentinels.get(num))
+        return out
+
+    def _setup_token_replaced_login(
+        self, account_info: tuple[int, str, str, str, bool, str, str]
+    ) -> bool:
+        """Whether a slot recorded as a login now stores a setup-token.
+
+        ``add-token`` always records an empty organizationUuid, so a
+        setup-token in a slot that has one replaced the login it was added
+        with (a switch that backed the live setup-token up into it). For the
+        active slot the caller judged the LIVE credential, which says
+        nothing about the slot: another process's setup-token can be live
+        under its label while its own backup is intact, so the backup
+        decides there. Only called for slots already judged setup-tokens.
+        """
+        num, email, _org_name, org_uuid, is_active, _creds, _alias = account_info
+        if not org_uuid:
+            return False
+        if not is_active:
+            return True
+        return is_setup_token_credential(
+            self._read_account_credentials(str(num), email)
+        )
 
     def _slot_token_dead(self, num: str, email: str) -> bool:
         """Is this slot quarantined as refresh-token-dead, right now?
@@ -5744,6 +5843,8 @@ class ClaudeAccountSwitcher:
                     disabled=self._disabled_from_data(seq_data, str(num)),
                     policy=self._policy_from_data(seq_data, str(num)),
                     login_expires_at=oauth.login_expires_at_iso(creds),
+                    setup_token=entry.setup_token,
+                    setup_token_mismatch=entry.setup_token_mismatch,
                 )
             )
         payload = {
@@ -5824,11 +5925,22 @@ class ClaudeAccountSwitcher:
         # in the JSON payload and logs for diagnostics.
         dup_warnings = self._duplicate_account_warnings(accounts_info)
         lockstep_warnings = self._lockstep_usage_warnings(accounts_info, entries)
-        if dup_warnings or lockstep_warnings:
+        mismatch_warnings = [
+            f"Account-{num} ({email}) holds a setup-token, but it was added "
+            f"as a login{f' for {org_name}' if org_name else ''} — its login "
+            "was overwritten. Log in with that account and re-add it: "
+            f"cswap add --slot {num}"
+            for num, email, org_name, _org_uuid, _active, _creds, _alias
+            in accounts_info
+            if entries[str(num)].setup_token_mismatch
+        ]
+        if dup_warnings or lockstep_warnings or mismatch_warnings:
             print()
             for msg in dup_warnings:
                 warning(msg)
             for msg in lockstep_warnings:
+                warning(msg)
+            for msg in mismatch_warnings:
                 warning(msg)
 
         # Running instances

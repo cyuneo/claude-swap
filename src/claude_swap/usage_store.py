@@ -314,6 +314,11 @@ class UsageEntry:
     # import-usage``) keeps every collector off this slot. Appended for the
     # same positional compatibility as ``claim_until``.
     held_until: float | None = None
+    # Collector overlays, never persisted (see ``_collect_usage_entries``):
+    # the slot's credential is a setup-token, so it is never polled; and,
+    # for one recorded as a login, that the setup-token replaced the login.
+    setup_token: bool = False
+    setup_token_mismatch: bool = False
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -443,7 +448,8 @@ def due_candidate(
 
     Due = past its ``nextPollAt``, not in failure backoff and not held for
     another machine's reading (``UsageStore.adopt``). Sentinel
-    accounts (api-key / no credentials) have nothing to fetch. A
+    accounts (api-key / no credentials) and setup-token slots (which the
+    collector never polls) have nothing to fetch. A
     perpetually failing account can't monopolize the slot: its backoff
     removes it from the due set between attempts.
 
@@ -459,6 +465,8 @@ def due_candidate(
             due.append((0.0, num))
             continue
         if entry.sentinel is not None:
+            continue
+        if entry.setup_token:
             continue
         if entry.token_dead():
             continue  # dead refresh-token: quarantined, needs a re-login
