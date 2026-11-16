@@ -9,9 +9,11 @@ the single ``json.dumps`` (see cli.py).
 from __future__ import annotations
 
 import math
+import time
 from datetime import datetime, timezone
 
 from claude_swap import oauth, pace
+from claude_swap.poll_policy import parse_reset_ts, window_reset_passed
 from claude_swap.models import AccountPolicy
 
 # Bump only on a breaking change to any payload shape. Scripts key off this.
@@ -44,12 +46,16 @@ USAGE_RELOGIN_REQUIRED = "re-login needed"
 USAGE_FOREIGN_CREDENTIAL = "foreign credential"
 
 
-def _window_to_json(entry: dict) -> dict:
+def _window_to_json(entry: dict, fetched_at: float | None = None) -> dict:
     """Project a 5h/7d usage window to JSON, preserving raw ``resetsAt``.
 
     ``countdown``/``clock`` are recomputed from ``resets_at`` at serialization
     time (the store may serve a measurement hours after its fetch); entries
-    without ``resets_at`` fall back to the fetch-time strings.
+    without ``resets_at`` fall back to the fetch-time strings. A window that
+    has reset since it was read (``fetched_at``) adds ``expired: true`` and,
+    when the reading time is known, ``lastSeenAt``: its ``pct`` is then the
+    last reading's, not current usage. No countdown is given once the stated
+    reset has passed (it would read "0m").
     """
     out: dict = {"pct": entry["pct"]}
     if "resets_at" in entry:
@@ -57,6 +63,14 @@ def _window_to_json(entry: dict) -> dict:
     cell = oauth.fresh_reset_strings(entry)
     if cell:
         out["countdown"], out["clock"] = cell
+    now = time.time()
+    reset_ts = parse_reset_ts(entry.get("resets_at"))
+    if reset_ts is not None and reset_ts <= now:
+        out.pop("countdown", None)
+    if window_reset_passed(entry, now, fetched_at):
+        out["expired"] = True
+        if fetched_at is not None:
+            out["lastSeenAt"] = _timestamp(fetched_at)
     return out
 
 
@@ -90,8 +104,10 @@ def _pace_fields(entry: dict, fetched_at: float | None) -> dict:
 
 def _weekly_window_to_json(entry: dict, fetched_at: float | None) -> dict:
     """A 7d/scoped window's JSON projection, with pace fields layered in."""
-    out = _window_to_json(entry)
-    out.update(_pace_fields(entry, fetched_at))
+    out = _window_to_json(entry, fetched_at)
+    if not out.get("expired"):
+        # Pace describes a window still running.
+        out.update(_pace_fields(entry, fetched_at))
     return out
 
 
@@ -108,11 +124,12 @@ def usage_to_json(usage: dict, fetched_at: float | None = None) -> dict:
     Sub-keys are emitted only when present in the source (the API does not always
     return every window or pay-as-you-go spend). ``fetched_at`` is the
     measurement's fetch time; passing it adds pace fields to the weekly
-    windows (``seven_day``, ``scoped``) only — never ``five_hour`` (issue #125).
+    windows (``seven_day``, ``scoped``) only — never ``five_hour`` (issue #125)
+    — and lets a window that has reset since say when it was last seen.
     """
     out: dict = {}
     if "five_hour" in usage:
-        out["fiveHour"] = _window_to_json(usage["five_hour"])
+        out["fiveHour"] = _window_to_json(usage["five_hour"], fetched_at)
     if "seven_day" in usage:
         out["sevenDay"] = _weekly_window_to_json(usage["seven_day"], fetched_at)
     if "spend" in usage:

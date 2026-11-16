@@ -174,16 +174,29 @@ def _pace_marker(window: dict, fetched_at: float | None) -> str:
     return "  (ahead of pace)" if result and result.ahead else ""
 
 
-def _reset_line(window: dict, now: float) -> str:
+def _reset_line(window: dict, now: float, fetched_at: float | None) -> str:
     """Body of a window that has reset since it was read: the old percentage
-    no longer describes it, so it is kept only as "(was N%)"."""
+    no longer describes it, so it is kept only as "(last seen N%, 4d ago)"."""
     ts = poll_policy.parse_reset_ts(window.get("resets_at"))
     assert ts is not None  # window_reset_passed only passes a parseable reset
     clock = oauth.reset_clock_string(
         datetime.fromtimestamp(ts, timezone.utc),
         datetime.fromtimestamp(now, timezone.utc),
     )
-    return f"{'—':>4}   reset  {clock:<12}  (was {window['pct']:.0f}%)"
+    seen = f"last seen {window['pct']:.0f}%"
+    if fetched_at is not None:
+        seen += f", {format_age(int(fetched_at * 1000))}"
+    return f"{'—':>4}   reset  {clock:<12}  ({seen})"
+
+
+def _countdown_suffix(window: dict, countdown: str, now: float) -> str:
+    """"  in 2h 13m" for a live window; "" once its stated reset has passed
+    (a reading taken after it), and "<1m" for the last minute, so a live
+    percentage never comes with "in 0m"."""
+    ts = poll_policy.parse_reset_ts(window.get("resets_at"))
+    if ts is not None and ts <= now:
+        return ""
+    return f"  in {'<1m' if countdown == '0m' else countdown}"
 
 
 def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[str]:
@@ -204,27 +217,27 @@ def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[st
     for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
         if w:
             if poll_policy.window_reset_passed(w, now, fetched_at):
-                rows.append((label, _reset_line(w, now)))
+                rows.append((label, _reset_line(w, now, fetched_at)))
                 continue
             # Pace only applies to the weekly (7d) window, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label == "7d" else ""
             cell = oauth.fresh_reset_strings(w)
             if cell:
                 countdown, clock = cell
-                rows.append((label, f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
+                rows.append((label, f"{w['pct']:>3.0f}%   resets {clock:<12}{_countdown_suffix(w, countdown, now)}{marker}"))
             else:
                 rows.append((label, f"{w['pct']:>3.0f}%{marker}"))
     for w in usage.get("scoped") or []:
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
         if poll_policy.window_reset_passed(w, now, fetched_at):
-            rows.append((w["name"], _reset_line(w, now)))
+            rows.append((w["name"], _reset_line(w, now, fetched_at)))
             continue
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
         cell = oauth.fresh_reset_strings(w)
         if cell:
             countdown, clock = cell
-            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}  in {countdown}{marker}"))
+            rows.append((w["name"], f"{w['pct']:>3.0f}%   resets {clock:<12}{_countdown_suffix(w, countdown, now)}{marker}"))
         else:
             rows.append((w["name"], f"{w['pct']:>3.0f}%{marker}"))
     width = max((len(label) for label, _ in rows), default=0) + 1  # label + ':'
@@ -315,6 +328,8 @@ def _usage_entry_lines(entry: UsageEntry) -> list[str]:
             and entry.age_s is not None
             and entry.age_s > _USAGE_AGE_NOTE_S
             and entry.fetched_at is not None
+            # A last window that has reset already says its reading's age.
+            and not lines[-1].endswith(" ago)")
         ):
             lines[-1] += f" · {format_age(int(entry.fetched_at * 1000))}"
         return [
@@ -5852,7 +5867,9 @@ class ClaudeAccountSwitcher:
         return None, "stay"
 
     def _duplicate_account_warnings(
-        self, accounts_info: list[tuple[int, str, str, str, bool, str, str]]
+        self,
+        accounts_info: list[tuple[int, str, str, str, bool, str, str]],
+        split: dict | None = None,
     ) -> list[str]:
         """Slots that provably authenticate as the same account.
 
@@ -5871,13 +5888,21 @@ class ClaudeAccountSwitcher:
         offline-detectable here — ``_lockstep_usage_warnings`` covers that
         case heuristically. The switch-time guard prevents new occurrences
         whenever the identity oracle answers.
+
+        With a config ``split`` (see ``_config_split``) the record-active slot
+        may not be the account whose credential is live, so its live
+        credential would match another slot's backup: only stored backups
+        are compared then, and anything still reported says the split may
+        be the cause.
         """
         data = self._get_sequence_data() or {}
         by_fp: dict[str, str] = {}
         by_identity: dict[tuple[str, str], str] = {}
         out: list[str] = []
-        for num, email, _org_name, org_uuid, _is_active, creds, _alias in accounts_info:
+        for num, email, _org_name, org_uuid, is_active, creds, _alias in accounts_info:
             snum = str(num)
+            if split and is_active:
+                creds = self._read_account_credentials(snum, email)
             fp = oauth.credential_fingerprint(creds) if creds else None
             if fp:
                 other = by_fp.get(fp)
@@ -5901,6 +5926,11 @@ class ClaudeAccountSwitcher:
                     )
                 elif not other:
                     by_identity[key] = snum
+        if split:
+            out = [
+                f"{msg} (may be caused by the account-record split above)"
+                for msg in out
+            ]
         return out
 
     def _lockstep_usage_warnings(
@@ -6003,7 +6033,8 @@ class ClaudeAccountSwitcher:
         }
         # Additive fields (absent when clean) — never printed warnings; the
         # JSON contract keeps stdout a single machine-readable object.
-        dup_warnings = self._duplicate_account_warnings(accounts_info)
+        split = self._config_split()
+        dup_warnings = self._duplicate_account_warnings(accounts_info, split)
         if dup_warnings:
             payload["duplicateAccountWarnings"] = dup_warnings
         lockstep_warnings = self._lockstep_usage_warnings(accounts_info, entries)
@@ -6012,7 +6043,6 @@ class ClaudeAccountSwitcher:
         unclaimed = self._store._list_unclaimed_credentials()
         if unclaimed:
             payload["unclaimedCredentials"] = sorted(unclaimed)
-        split = self._config_split()
         if split:
             payload["configSplit"] = split
         return payload
@@ -6075,7 +6105,8 @@ class ClaudeAccountSwitcher:
         # here: users can't act on them (recovery is always /login + cswap
         # add), and with no GC a one-time event would nag forever. They stay
         # in the JSON payload and logs for diagnostics.
-        dup_warnings = self._duplicate_account_warnings(accounts_info)
+        split = self._config_split()
+        dup_warnings = self._duplicate_account_warnings(accounts_info, split)
         lockstep_warnings = self._lockstep_usage_warnings(accounts_info, entries)
         mismatch_warnings = [
             f"Account-{num} ({email}) holds a setup-token, but it was added "
@@ -6086,11 +6117,11 @@ class ClaudeAccountSwitcher:
             in accounts_info
             if entries[str(num)].setup_token_mismatch
         ]
-        split = self._config_split()
-        if split:
-            mismatch_warnings.append(self._config_split_message(split))
-        if dup_warnings or lockstep_warnings or mismatch_warnings:
+        if split or dup_warnings or lockstep_warnings or mismatch_warnings:
             print()
+            # First: a duplicate warning may refer to it as "above".
+            if split:
+                warning(self._config_split_message(split))
             for msg in dup_warnings:
                 warning(msg)
             for msg in lockstep_warnings:

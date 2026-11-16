@@ -845,6 +845,11 @@ class TestSettingsAndJson:
         assert rows["2"]["lastUsage7d"] == 95
         assert rows["2"]["usage7d"] is None
         assert rows["1"]["lastUsage7d"] == 88
+        # Which window reset, and when the reading was taken.
+        assert rows["2"]["expired7d"] is True
+        assert "expired5h" not in rows["2"]
+        assert rows["2"]["lastSeenAt"] == pytest.approx(now - 1200, abs=5)
+        assert "expired7d" not in rows["1"] and "lastSeenAt" not in rows["1"]
 
     @pytest.mark.parametrize("listed", [1200], indirect=True)
     def test_s3_rolled_5h_is_not_a_limit(self, listed):

@@ -113,7 +113,7 @@ def _pace_suffix(window: dict, fetched_at: float | None) -> str:
 def _reset_row(label: str, window: dict) -> tuple[str, None, str, str]:
     """Row of a window that has reset since it was read: no current
     percentage (the bar reads "usage unknown"), the old one kept as
-    "was N%" — the CLI's "reset … (was N%)"."""
+    "was N%" — the CLI's "reset … (last seen N%, …)"."""
     suffix = f"reset · was {float(window['pct']):.0f}%"
     return (label, None, suffix, suffix)
 

@@ -947,6 +947,16 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             ),
             "capacity": capacity,
         })
+        # Additive, absent when false: a window that has reset since the
+        # reading (lastUsage5h/7d is then what it was), and when that reading
+        # was taken (epoch seconds, like resetsAt5h/7d).
+        for key, label in (("five_hour", "5h"), ("seven_day", "7d")):
+            if window_reset_passed(
+                (usage.last_good or {}).get(key), now, usage.fetched_at
+            ):
+                rows[-1][f"expired{label}"] = True
+                if usage.fetched_at is not None:
+                    rows[-1]["lastSeenAt"] = usage.fetched_at
         # Additive, absent when false (same as the --list --json rows).
         if usage.setup_token:
             rows[-1]["setupToken"] = True

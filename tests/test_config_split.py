@@ -243,6 +243,54 @@ class TestSurfaced:
         assert "configSplit" not in s.list_accounts(json_output=True)
 
 
+def _creds(refresh: str) -> str:
+    return json.dumps(
+        {"claudeAiOauth": {"accessToken": "sk-fake", "refreshToken": refresh}}
+    )
+
+
+class TestDuplicatesUnderSplit:
+    """The live credential (rt-fake) is #7's while the record says #5."""
+
+    def test_correct_backups_report_no_duplicate(self, split_home):
+        home, _ = split_home
+        s = _no_usage(_switcher(home))
+        s._write_account_credentials("5", "user5@example.com", _creds("rt-five"))
+        s._write_account_credentials("7", "user7@example.com", _creds("rt-fake"))
+        payload = s.list_accounts(json_output=True)
+        assert "configSplit" in payload
+        assert "duplicateAccountWarnings" not in payload
+
+    def test_duplicate_backups_still_reported_with_the_split_named(
+        self, split_home, capsys,
+    ):
+        home, _ = split_home
+        s = _no_usage(_switcher(home))
+        s._write_account_credentials("5", "user5@example.com", _creds("rt-fake"))
+        s._write_account_credentials("7", "user7@example.com", _creds("rt-fake"))
+        payload = s.list_accounts(json_output=True)
+        (msg,) = payload["duplicateAccountWarnings"]
+        assert "Account-5 and Account-7 hold the same credential" in msg
+        assert msg.endswith(
+            "(may be caused by the account-record split above)"
+        )
+        s.list_accounts()
+        out = capsys.readouterr().out
+        assert out.index("Account records disagree") < out.index(
+            "may be caused by the account-record split above"
+        )
+
+    def test_without_split_live_credential_is_compared(self, split_home):
+        home, data_dir = split_home
+        _write(data_dir / ".claude.json", _identity("user5@example.com", "uuid-5"))
+        s = _no_usage(_switcher(home))
+        s._write_account_credentials("5", "user5@example.com", _creds("rt-five"))
+        s._write_account_credentials("7", "user7@example.com", _creds("rt-fake"))
+        (msg,) = s.list_accounts(json_output=True)["duplicateAccountWarnings"]
+        assert "Account-5 and Account-7 hold the same credential" in msg
+        assert "split" not in msg
+
+
 class TestServiceRecordsItsView:
     @pytest.fixture
     def h(self, split_home):

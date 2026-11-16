@@ -100,9 +100,11 @@ class TestJsonHelpers:
         assert out["spend"]["countdown"] == countdown
         assert out["spend"]["clock"] == clock
 
-    def test_usage_to_json_adds_pace_fields_when_fetched_at_given(self):
+    def test_usage_to_json_adds_pace_fields_when_fetched_at_given(self, monkeypatch):
         # 1 day elapsed of the week, 50% used -> far ahead of the ~14% expected.
         now = 1_700_000_000.0
+        # Read at `now`: the window has not reset yet.
+        monkeypatch.setattr("claude_swap.json_output.time.time", lambda: now)
         resets_at = (datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=6)).isoformat()
         usage = {"seven_day": {"pct": 50.0, "resets_at": resets_at}}
         out = usage_to_json(usage, fetched_at=now)
@@ -111,8 +113,10 @@ class TestJsonHelpers:
         assert "projectedExhaustionAt" in out["sevenDay"]
         assert out["sevenDay"]["willLastToReset"] is False  # 50% after 1/7 of the week won't last
 
-    def test_usage_to_json_pace_fields_on_scoped_windows(self):
+    def test_usage_to_json_pace_fields_on_scoped_windows(self, monkeypatch):
         now = 1_700_000_000.0
+        # Read at `now`: the window has not reset yet.
+        monkeypatch.setattr("claude_swap.json_output.time.time", lambda: now)
         resets_at = (datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=6)).isoformat()
         usage = {"scoped": [{"name": "Fable", "pct": 50.0, "resets_at": resets_at}]}
         out = usage_to_json(usage, fetched_at=now)
@@ -187,6 +191,52 @@ class TestJsonHelpers:
         from claude_swap.json_output import account_row
 
         assert "loginExpiresAt" not in account_row(1, "a@x.com", "", "", True, None)
+
+
+class TestExpiredWindows:
+    """A window that reset since its reading is marked, not counted down."""
+
+    @staticmethod
+    def _iso(ts: float) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+    def test_passed_window_is_expired_with_last_seen(self):
+        import time
+
+        now = time.time()
+        fetched = now - 4 * 86400
+        usage = {
+            "five_hour": {"pct": 100.0, "resets_at": self._iso(now - 600)},
+            "seven_day": {"pct": 60.0, "resets_at": self._iso(now - 60)},
+            "scoped": [
+                {"name": "Fable", "pct": 100.0, "resets_at": self._iso(now - 60)},
+            ],
+        }
+        out = usage_to_json(usage, fetched)
+        seen = datetime.fromtimestamp(fetched, tz=timezone.utc).isoformat(
+            timespec="seconds"
+        ).replace("+00:00", "Z")
+        for window in (out["fiveHour"], out["sevenDay"], out["scoped"][0]):
+            assert window["expired"] is True
+            assert window["lastSeenAt"] == seen
+            assert "countdown" not in window
+            assert "aheadOfPace" not in window
+        assert out["fiveHour"]["pct"] == 100.0
+
+    def test_live_and_read_after_reset_windows_are_not_expired(self):
+        import time
+
+        now = time.time()
+        usage = {
+            "five_hour": {"pct": 30.0, "resets_at": self._iso(now + 3600)},
+            # Read after the stated reset: current, but no "0m" countdown.
+            "seven_day": {"pct": 12.0, "resets_at": self._iso(now - 600)},
+        }
+        out = usage_to_json(usage, now - 300)
+        assert "expired" not in out["fiveHour"] and "countdown" in out["fiveHour"]
+        assert "expired" not in out["sevenDay"]
+        assert "countdown" not in out["sevenDay"]
+        assert "lastSeenAt" not in out["sevenDay"]
 
 
 # --------------------------------------------------------------------------- #

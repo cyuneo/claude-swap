@@ -7029,9 +7029,22 @@ class TestFormatUsageLines:
             "seven_day": {"pct": 40.0, "resets_at": self._iso(now + 86400)},
         }
         five, seven = _format_usage_lines(usage, now - 1200)
-        assert "reset" in five and "(was 95%)" in five
+        assert "reset" in five and "(last seen 95%, 20m ago)" in five
         assert "in 0m" not in five and "95%   resets" not in five
         assert "40%   resets" in seven
+
+    def test_live_window_never_says_in_0m(self, monkeypatch):
+        now = 1_700_000_000.0
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
+        usage = {
+            # Read after its stated reset: current, but the reset is past.
+            "five_hour": {"pct": 12.0, "resets_at": self._iso(now - 600)},
+            # Resets within the minute.
+            "seven_day": {"pct": 40.0, "resets_at": self._iso(now + 30)},
+        }
+        five, seven = _format_usage_lines(usage, now - 300)
+        assert "12%   resets" in five and " in " not in five
+        assert seven.rstrip().endswith("in <1m")
 
     def test_passed_windows_carry_no_markers(self, monkeypatch):
         now = 1_700_000_000.0
@@ -7044,8 +7057,26 @@ class TestFormatUsageLines:
             ],
         }
         seven, fable = _format_usage_lines(usage, now - 86400)
-        assert "(was 50%)" in seven and "pace" not in seven
-        assert "(was 100%)" in fable and "(!)" not in fable
+        assert "(last seen 50%, 1d ago)" in seven and "pace" not in seven
+        assert "(last seen 100%, 1d ago)" in fable and "(!)" not in fable
+
+    def test_entry_age_not_repeated_after_a_reset_line(self, monkeypatch):
+        from claude_swap.switcher import _usage_entry_lines
+        from claude_swap.usage_store import UsageEntry
+
+        now = 1_700_000_000.0
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
+        fetched = now - 4 * 86400
+        entry = UsageEntry(
+            last_good={
+                "seven_day": {"pct": 100.0, "resets_at": self._iso(now - 60)},
+            },
+            fetched_at=fetched,
+            age_s=now - fetched,
+        )
+        (line,) = _usage_entry_lines(entry)
+        assert line.count("4d ago") == 1
+        assert "(last seen 100%, 4d ago)" in line
 
     def test_reading_after_the_reset_keeps_the_live_line(self, monkeypatch):
         # The reading was taken after the stated reset: it describes the new
