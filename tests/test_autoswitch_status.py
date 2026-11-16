@@ -48,7 +48,7 @@ from tests.test_autoswitch import EngineHarness
 STATUS_KEYS = {
     "schemaVersion", "pid", "startedAt", "lastTickAt", "nextTickAt",
     "outcome", "trigger", "reason", "detail", "active", "paused", "settings",
-    "effectiveLine",
+    "effectiveLine", "liveStore",
 }
 
 

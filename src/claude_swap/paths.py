@@ -97,6 +97,49 @@ def get_credentials_path() -> Path:
     return get_claude_config_home() / ".credentials.json"
 
 
+def config_record_candidates() -> list[tuple[str | None, Path, Path]]:
+    """``(CLAUDE_CONFIG_DIR, global config, credentials)`` for each view.
+
+    The views Claude Code itself would take: this process's own, the
+    default profile's (``CLAUDE_CONFIG_DIR`` unset: ``~/.claude.json``) and
+    ``CLAUDE_CONFIG_DIR=~/.claude`` (``~/.claude/.claude.json``). The first
+    item is the env value of that view, None when unset. With ``~/.claude``
+    a symlink to a directory another process names in ``CLAUDE_CONFIG_DIR``,
+    two of these share one credential file but not one account record.
+
+    Read-only: no env is read beyond the existing ``CLAUDE_CONFIG_DIR`` and
+    nothing is created. Views whose config resolves to the same file as an
+    earlier one are dropped, so this process's own view is never compared
+    with itself under another spelling.
+    """
+    default_home = get_default_claude_config_home()
+    default_creds = default_home / ".credentials.json"
+    views = [
+        (
+            os.environ.get("CLAUDE_CONFIG_DIR") or None,
+            get_global_config_path(),
+            get_credentials_path(),
+        ),
+        (None, get_default_global_config_path(), default_creds),
+        (
+            str(default_home),
+            _pick_global_config(
+                default_home / ".config.json", default_home / ".claude.json"
+            ),
+            default_creds,
+        ),
+    ]
+    seen: set[str] = set()
+    out: list[tuple[str | None, Path, Path]] = []
+    for env, config, creds in views:
+        key = os.path.realpath(config)
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append((env, config, creds))
+    return out
+
+
 def get_legacy_backup_root() -> Path:
     """Return the legacy (pre-XDG) backup root: ``~/.claude-swap-backup``."""
     return Path.home() / LEGACY_BACKUP_DIRNAME

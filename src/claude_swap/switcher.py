@@ -83,6 +83,7 @@ from claude_swap.printer import (
     warning,
 )
 from claude_swap.paths import (
+    config_record_candidates,
     get_backup_root,
     get_credentials_path,
     get_default_claude_config_home,
@@ -3244,7 +3245,10 @@ class ClaudeAccountSwitcher:
         ``_reject_foreign_credential_capture`` exists to close, so the guard
         must not widen it.
         """
-        config_path = self._get_claude_config_path()
+        return self._identity_from_config(self._get_claude_config_path())
+
+    def _identity_from_config(self, config_path: Path) -> tuple[str, str, str] | None:
+        """``(email, org_uuid, account_uuid)`` from one read of ``config_path``."""
         if not config_path.exists():
             return None
         data = self._read_json(config_path)
@@ -3364,6 +3368,131 @@ class ClaudeAccountSwitcher:
                     account.get("organizationUuid", "") == organization_uuid):
                 return num
         return None
+
+    @staticmethod
+    def _slot_for_identity(
+        data: dict, identity: tuple[str, str, str]
+    ) -> str | None:
+        """Slot of ``(email, org, uuid)``: by uuid first, then (email, org).
+
+        A setup-token slot and a login slot can share (email, org); only the
+        uuid tells them apart."""
+        email, org_uuid, account_uuid = identity
+        if account_uuid:
+            for num, account in data.get("accounts", {}).items():
+                if account.get("uuid") == account_uuid:
+                    return num
+        return ClaudeAccountSwitcher._find_account_slot(data, email, org_uuid)
+
+    def _config_split(self) -> dict | None:
+        """Account records that disagree over one shared credential file.
+
+        Claude Code keeps the credential in ``<config home>/.credentials.json``
+        but the account record in ``(CLAUDE_CONFIG_DIR or $HOME)/.claude.json``.
+        With ``~/.claude`` a symlink to the directory another process names
+        in ``CLAUDE_CONFIG_DIR``, both read one credential but two records,
+        and a switch updates only its own record. Returns None when every
+        view that shares this process's credential file names one account
+        (or none), else ``{"credentials", "records", "remedy"}`` with one
+        record per view: its config path, its ``configDir`` (None for
+        ``CLAUDE_CONFIG_DIR`` unset), ``self``, the slot ``number`` it names
+        (None when unmanaged) and its ``mtime``. Numbers only, never emails.
+
+        Read-only. A Keychain store is never compared: its credential is not
+        a file this check could match.
+        """
+        try:
+            if not self._uses_file_backup_backend():
+                return None
+            own_creds = get_credentials_path()
+            if not own_creds.is_file():
+                return None
+            records = []
+            for i, (env, config, creds) in enumerate(config_record_candidates()):
+                try:
+                    if not config.is_file() or not os.path.samefile(creds, own_creds):
+                        continue
+                    mtime = config.stat().st_mtime
+                except OSError:
+                    continue
+                identity = self._identity_from_config(config)
+                if identity is None:
+                    # Logged out or API-key mode: names no account to
+                    # disagree with.
+                    continue
+                records.append((i == 0, env, config, mtime, identity))
+        except OSError:
+            return None
+        if len(records) < 2:
+            return None
+        first = records[0][4]
+
+        def same(a: tuple[str, str, str], b: tuple[str, str, str]) -> bool:
+            # An old record without accountUuid is not a different account.
+            return a[:2] == b[:2] and (not a[2] or not b[2] or a[2] == b[2])
+
+        if all(same(first, r[4]) for r in records[1:]):
+            return None
+        data = self._get_sequence_data() or {}
+        remedy = (
+            "Run every Claude and cswap process with the same "
+            "CLAUDE_CONFIG_DIR"
+            + (
+                " (for the service: systemctl --user edit cswap-auto)"
+                if self.platform in (Platform.LINUX, Platform.WSL)
+                else ""
+            )
+            + ", or delete or rename the record no process should use."
+        )
+        return {
+            "credentials": os.path.realpath(own_creds),
+            "records": [
+                {
+                    "config": os.path.realpath(config),
+                    "configDir": env,
+                    "self": is_self,
+                    "number": (
+                        int(num)
+                        if (num := self._slot_for_identity(data, identity))
+                        else None
+                    ),
+                    "mtime": mtime,
+                }
+                for is_self, env, config, mtime, identity in records
+            ],
+            "remedy": remedy,
+        }
+
+    @staticmethod
+    def _config_split_message(split: dict) -> str:
+        """One warning line for a ``_config_split`` result."""
+        parts = []
+        for rec in split["records"]:
+            env = rec["configDir"]
+            view = (
+                "CLAUDE_CONFIG_DIR unset" if env is None
+                else f"CLAUDE_CONFIG_DIR={abbreviate_path(env)}"
+            )
+            who = (
+                f"Account-{rec['number']}" if rec["number"] is not None
+                else "an unmanaged account"
+            )
+            modified = datetime.fromtimestamp(rec["mtime"]).strftime(
+                "%Y-%m-%d %H:%M"
+            )
+            parts.append(
+                f"{abbreviate_path(rec['config'])} ({view}"
+                f"{', this process' if rec['self'] else ''}) says {who}, "
+                f"modified {modified}"
+            )
+        return (
+            "Account records disagree over one credential file "
+            f"({abbreviate_path(split['credentials'])}): "
+            + "; ".join(parts)
+            + ". A switch updates only its own record, so processes with "
+            "another CLAUDE_CONFIG_DIR see the wrong active account. "
+            + split["remedy"]
+        )
 
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""
@@ -5883,6 +6012,9 @@ class ClaudeAccountSwitcher:
         unclaimed = self._store._list_unclaimed_credentials()
         if unclaimed:
             payload["unclaimedCredentials"] = sorted(unclaimed)
+        split = self._config_split()
+        if split:
+            payload["configSplit"] = split
         return payload
 
     def list_accounts(
@@ -5954,6 +6086,9 @@ class ClaudeAccountSwitcher:
             in accounts_info
             if entries[str(num)].setup_token_mismatch
         ]
+        split = self._config_split()
+        if split:
+            mismatch_warnings.append(self._config_split_message(split))
         if dup_warnings or lockstep_warnings or mismatch_warnings:
             print()
             for msg in dup_warnings:
@@ -6013,7 +6148,16 @@ class ClaudeAccountSwitcher:
         return self._collect_usage_entries([info])[str(account_num)]
 
     def _build_status_payload(self) -> dict:
-        """Build the ``--status --json`` payload (no active / unmanaged / managed)."""
+        """Build the ``--status --json`` payload (no active / unmanaged / managed).
+
+        Additive ``configSplit`` (absent when clean): see ``_config_split``."""
+        payload = self._build_status_payload_core()
+        split = self._config_split()
+        if split:
+            payload["configSplit"] = split
+        return payload
+
+    def _build_status_payload_core(self) -> dict:
         identity = self._get_current_account()
         if identity is None:
             return {"schemaVersion": SCHEMA_VERSION, "active": None}
@@ -6076,7 +6220,14 @@ class ClaudeAccountSwitcher:
         """Display current account status (or return the schema-v1 payload)."""
         if json_output:
             return self._build_status_payload()
+        self._status_human()
+        split = self._config_split()
+        if split:
+            print()
+            warning(self._config_split_message(split))
+        return None
 
+    def _status_human(self) -> None:
         identity = self._get_current_account()
         if identity is None:
             print(f"{bolded('Status:')} {dimmed('No active Claude account')}")

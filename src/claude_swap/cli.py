@@ -1137,7 +1137,42 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         "service": service,
         "history": history,
     }
+    # Additive, absent when clean: account records that disagree over one
+    # credential file, seen from here, and the running service reading
+    # another record than this process does (its CLAUDE_CONFIG_DIR differs).
+    split = switcher._config_split()
+    if split:
+        block["configSplit"] = split
+    mismatch = _service_view_mismatch(service, active_number)
+    if mismatch:
+        block["serviceViewMismatch"] = mismatch
     return rows, block
+
+
+def _service_view_mismatch(service: dict | None, own_active: str | None) -> dict | None:
+    """The running service shares this process's credential file but reads
+    another account record, else None.
+
+    Shown whatever ``active`` says on either side: the next switch on one
+    side leaves the other's record behind. Numbers only, as strings."""
+    from claude_swap.paths import get_credentials_path, get_global_config_path
+
+    if service is None or service.get("stale"):
+        return None
+    live = service.get("liveStore")
+    if not isinstance(live, dict):
+        return None
+    own_config = os.path.realpath(get_global_config_path())
+    own_creds = os.path.realpath(get_credentials_path())
+    if live.get("credentials") != own_creds or live.get("config") in (None, own_config):
+        return None
+    active = service.get("active")
+    return {
+        "serviceConfig": live.get("config"),
+        "serviceActive": None if active is None else str(active),
+        "ownConfig": own_config,
+        "ownActive": own_active,
+    }
 
 
 def _policy_command(argv: list[str]) -> None:

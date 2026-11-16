@@ -75,6 +75,7 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, window_line
 from claude_swap.locking import FileLock
+from claude_swap.paths import get_credentials_path, get_global_config_path
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -1140,6 +1141,9 @@ class AutoSwitchEngine:
         self._tick_record: dict = {}
         self._paused_until: float | str | None = None
         self._in_loop = False
+        # Account records that disagree over the shared credential file
+        # (switcher._config_split), checked once per real tick.
+        self._config_split: dict | None = None
         # Window capacity: identity key → at-risk flag last reported. Only
         # dry-run reads it (it writes no state, so without it every tick
         # would re-announce the same flip); real ticks read the state file.
@@ -1725,6 +1729,8 @@ class AutoSwitchEngine:
         self._tick_record = {}
         outcome = self._tick_guarded()
         self._last_tick_at = self.clock()
+        if not self.dry_run:
+            self._check_config_split()
         if not self._in_loop:
             self._write_status(outcome, next_tick_at=None)
         return outcome
@@ -4440,7 +4446,7 @@ class AutoSwitchEngine:
     ) -> dict:
         s = self.settings
         rec = self._tick_record
-        return {
+        payload = {
             "schemaVersion": STATUS_SCHEMA_VERSION,
             "pid": os.getpid(),
             "startedAt": self._started_at,
@@ -4473,6 +4479,37 @@ class AutoSwitchEngine:
                 "pausedUntil": self._paused_until,
             },
         }
+        # The files this process reads, so `cswap policy list --json` in
+        # another environment can tell when both share one credential but
+        # not one account record. Realpaths; numbers, never emails.
+        payload["liveStore"] = {
+            "config": os.path.realpath(get_global_config_path()),
+            "credentials": os.path.realpath(get_credentials_path()),
+        }
+        if self._config_split is not None:
+            payload["configSplit"] = self._config_split
+        return payload
+
+    def _check_config_split(self) -> None:
+        """Refresh ``_config_split``; log when a split appears or clears.
+
+        Read-only and never raises: a failed check reads as no split."""
+        try:
+            split = self.switcher._config_split()
+        except Exception:
+            split = None
+        if not isinstance(split, dict):
+            split = None
+        if (split is None) != (self._config_split is None):
+            if split is not None:
+                _logger.warning(
+                    "%s", self.switcher._config_split_message(split)
+                )
+            else:
+                _logger.warning(
+                    "account records agree again over the shared credential file"
+                )
+        self._config_split = split
 
     def _write_status(
         self, outcome: TickOutcome, next_tick_at: float | None
