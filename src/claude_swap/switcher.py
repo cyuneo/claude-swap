@@ -7022,7 +7022,8 @@ class ClaudeAccountSwitcher:
           triggered).
         - ``"unattributed"``   — the identity oracle was silent, but the
           live credential has no refresh token (setup-token), differs from
-          the slot's stored login and is held by no other slot: it cannot be
+          the slot's stored login (or that login could not be read) and is
+          held by no other slot: it cannot be
           this slot's rotation. Preserved in a safety copy, never written.
           (Held by another slot instead → ``"foreign-synced"``.)
         - ``"unresolved"``     — mismatch and identity could not be
@@ -7076,7 +7077,7 @@ class ClaudeAccountSwitcher:
             ) is False:
                 return ("known-foreign", None)
             return self._refine_unresolved(
-                current_account, backup, live_at, data
+                current_account, current_email, backup, live_at, data
             )
         r_email = resolved.get("email") or ""
         r_org = resolved.get("organizationUuid") or ""
@@ -7124,7 +7125,7 @@ class ClaudeAccountSwitcher:
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
             return self._refine_unresolved(
-                current_account, backup, live_at, data
+                current_account, current_email, backup, live_at, data
             )
         # A cross-slot attribution must be uuid-positive: an email+org match
         # against a slot with no recorded uuid (add-token placeholder) is not
@@ -7147,6 +7148,7 @@ class ClaudeAccountSwitcher:
     def _refine_unresolved(
         self,
         current_account: str,
+        current_email: str,
         backup: str | None,
         live_at: str | None,
         data: dict,
@@ -7161,7 +7163,10 @@ class ClaudeAccountSwitcher:
         ("foreign-synced": nothing to preserve, nothing written), or it
         differs from this slot's stored login and is preserved instead of
         written ("unattributed"). Writing it used to replace a real login's
-        only refresh token with the setup-token.
+        only refresh token with the setup-token. A stored login that could
+        not be *read* (an ``.enc`` that raised, a locked Keychain) is not an
+        absent one: the fail-open would put the setup-token over it, so it
+        is preserved too.
         """
         if not live_at:
             return ("unresolved", None)
@@ -7172,6 +7177,11 @@ class ClaudeAccountSwitcher:
             if other and oauth.access_token_fingerprint(other) == live_at:
                 return ("foreign-synced", num)
         if backup:
+            return ("unattributed", None)
+        value, unreadable = self._read_account_credentials_ex(
+            current_account, current_email
+        )
+        if value or unreadable:
             return ("unattributed", None)
         return ("unresolved", None)
 

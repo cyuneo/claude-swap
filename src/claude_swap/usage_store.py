@@ -325,6 +325,12 @@ class UsageEntry:
     # bounds what the account can do, so decisions treat it as unknown.
     # Computed by UsageStore.entries().
     window_rolled: bool = False
+    # For a ``window_rolled`` reading that would otherwise still be trusted:
+    # ``last_good`` without the windows that reset (their old figures no
+    # longer apply, the rest still bound the account). Lets the engine keep
+    # the active account below its line through a failed post-reset poll
+    # instead of counting it unhealthy. None otherwise.
+    unrolled: dict | None = None
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -550,6 +556,25 @@ def _window_rolled(
         elif pct >= 100.0:
             return False
     return rolled
+
+
+def _without_rolled(last_good: dict, now: float, reading_at: float | None) -> dict:
+    """``last_good`` minus the windows that reset since the reading (the
+    same per-window test as ``_window_rolled``)."""
+
+    def gone(window: object) -> bool:
+        return isinstance(window, dict) and window_reset_passed(
+            window, now, reading_at, RESET_SLACK_S
+        )
+
+    out = {
+        key: value
+        for key, value in last_good.items()
+        if key not in ("five_hour", "seven_day") or not gone(value)
+    }
+    if isinstance(last_good.get("scoped"), list):
+        out["scoped"] = [w for w in last_good["scoped"] if not gone(w)]
+    return out
 
 
 def _rate_limited_trust_ok(
@@ -1012,14 +1037,27 @@ class UsageStore:
             # polls this account and hands its readings over, so between two
             # hand-overs the last one is what decisions should run on.
             held = held_until is not None and now < held_until
-            trust_extended = (
-                within_ceiling
-                and (
-                    consecutive_failures > 0
-                    or (next_poll_at is not None and now < next_poll_at)
-                    or live_claim
-                    or held
+            deliberate = (
+                consecutive_failures > 0
+                or (next_poll_at is not None and now < next_poll_at)
+                or live_claim
+                or held
+            )
+            trust_extended = within_ceiling and deliberate
+            unrolled = (
+                _without_rolled(
+                    last_good,
+                    now,
+                    (now - age_s) if age_s is not None else None,
                 )
+                if rolled
+                and isinstance(last_good, dict)
+                and age_s is not None
+                and (
+                    age_s <= STALE_OK_S
+                    or (age_s <= TRUST_MAX_AGE_S and deliberate)
+                )
+                else None
             )
             out[num] = UsageEntry(
                 last_good=last_good if isinstance(last_good, dict) else None,
@@ -1039,6 +1077,7 @@ class UsageStore:
                 claim_until=claim_until,
                 held_until=held_until,
                 window_rolled=rolled,
+                unrolled=unrolled,
             )
         return out
 

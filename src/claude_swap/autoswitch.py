@@ -2641,6 +2641,33 @@ class AutoSwitchEngine:
                 )
             else:
                 self._idle_hold_since = None
+                entry = entries.get(current)
+                held = (
+                    entry.unrolled
+                    if entry is not None and usage.get(current) is None
+                    else None
+                )
+                held_binding = (
+                    self._binding(held, settings, thresholds[current])
+                    if held is not None
+                    else None
+                )
+                if held is not None and not (
+                    held_binding is not None and held_binding.over
+                ):
+                    # A window reset since the last reading and the poll
+                    # after the reset has not succeeded yet. A reset only
+                    # frees room, and the windows that did not reset are
+                    # still below the line: hold, without counting toward
+                    # failover, until a reading comes in (or the reading
+                    # ages past its trust ceiling and counting resumes).
+                    self._emit(
+                        NoSwitchEvent(
+                            reason="below-threshold",
+                            detail="a window reset since the last reading",
+                        )
+                    )
+                    return TickOutcome.NO_ACTION
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(
@@ -4101,6 +4128,16 @@ class AutoSwitchEngine:
         active_headroom = oauth.account_headroom(
             active_value if isinstance(active_value, dict) else None, self._models
         )
+        # Unknown only because a window reset since the reading (see
+        # UsageEntry.unrolled): the tick holds on the windows that did not
+        # reset, so only their nearness to a line calls for escalation.
+        active_entry = entries.get(current)
+        held = (
+            active_entry.unrolled
+            if active_value is None and active_entry is not None
+            else None
+        )
+        line_value = active_value if isinstance(active_value, dict) else held
         # The caller's tick-snapshotted lines, so one tick fetches and decides
         # on the same values even if apply_threshold() lands mid-tick. No
         # threshold means "the engine's own" for BOTH lines: None is a legal
@@ -4114,13 +4151,15 @@ class AutoSwitchEngine:
         # this is exactly "binding utilization within the margin".
         near_a_line = any(
             pct >= window_line(label, threshold, weekly_threshold) - ESCALATION_MARGIN_PCT
-            for label, pct, _ in oauth.relevant_windows(
-                active_value if isinstance(active_value, dict) else None, self._models
-            )
+            for label, pct, _ in oauth.relevant_windows(line_value, self._models)
         )
         escalate = bool(candidates) and (
-            (active_headroom is None and active_value != USAGE_TOKEN_EXPIRED)
-            or (active_headroom is not None and near_a_line)
+            (
+                active_headroom is None
+                and active_value != USAGE_TOKEN_EXPIRED
+                and held is None
+            )
+            or near_a_line
         )
         self._collect_escalated = escalate
         if escalate:

@@ -7858,6 +7858,57 @@ class TestProvenanceGuard:
         assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
         assert len(switcher.list_unclaimed_credentials()) == 1
 
+    def test_setup_token_over_unreadable_outgoing_backup_is_stashed(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """The outgoing slot's stored login exists but its read failed (an
+        .enc that raised, a locked Keychain): that is not an absent backup,
+        so the fail-open must not put the setup-token over it."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store.pop(("1", "test@example.com"), None)
+        live_state = {"creds": self._SETUP}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        writes: list = []
+
+        def read_ex(num, email):
+            if str(num) == "1":
+                return "", True
+            return creds_store.get((str(num), email), ""), False
+
+        try:
+            with patch.object(
+                switcher, "_read_account_credentials_ex", side_effect=read_ex
+            ), patch.object(
+                switcher, "_write_account_credentials",
+                side_effect=lambda num, email, creds: writes.append(str(num)),
+            ):
+                op = self._run_switch(switcher, resolver=None)
+        finally:
+            for p in patches:
+                p.stop()
+        assert "1" not in writes
+        stash = switcher.list_unclaimed_credentials()
+        assert [e["reason"] for e in stash.values()] == ["unattributed"]
+        assert any("setup-token" in w for w in op["warnings"])
+
+    def test_setup_token_over_absent_outgoing_backup_still_fails_open(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A genuinely absent stored login keeps the pre-fix backup."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store.pop(("1", "test@example.com"), None)
+        op, _ = self._switch_with_live(
+            switcher, creds_store, configs_store, self._SETUP,
+        )
+        assert creds_store[("1", "test@example.com")] == self._SETUP
+        assert switcher.list_unclaimed_credentials() == {}
+
     def test_non_oauth_live_credential_still_fails_open(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

@@ -7474,7 +7474,8 @@ class TestRolledWindowIsNotALimit:
         assert outcome is TickOutcome.NO_ACTION
         assert "switch" not in harness.kinds()
         no_switch = [e for e in harness.events if e.kind == "no-switch"]
-        assert no_switch and no_switch[-1].reason == "active-usage-unknown"
+        assert no_switch and no_switch[-1].reason == "below-threshold"
+        assert entries["1"].decision_value() is None
 
     def test_exhausted_7d_still_switches_when_5h_rolled(self, harness):
         now = harness.clock.now
@@ -7488,3 +7489,49 @@ class TestRolledWindowIsNotALimit:
         assert outcome is TickOutcome.SWITCHED
         switch = [e for e in harness.events if e.kind == "switch"]
         assert switch and switch[-1].trigger != "failover"
+
+    def _failed_post_reset_poll(self, h, usage):
+        store = h.switcher._usage_store
+        store.record({"1": FetchRecord(usage=usage)}, self.IDENT)
+        h.clock.advance(660)  # the 5h reset below, plus the planner's grace
+        store.record({"1": FetchRecord(error="timeout")}, self.IDENT)
+        h.clock.advance(30)
+        store.record(
+            {"2": FetchRecord(usage=_usage(10)), "3": FetchRecord(usage=_usage(20))},
+            self.IDENT,
+        )
+        return store.entries(self.IDENT)
+
+    def test_failed_post_reset_poll_does_not_fail_over(self, harness):
+        """The active's 5h window reset and the poll after it timed out:
+        a reset only frees room, so the account holds instead of counting
+        toward failover, and the collector does not escalate."""
+        now = harness.clock.now
+        usage = {
+            "five_hour": {"pct": 30.0, "resets_at": _iso_at(now + 600)},
+            "seven_day": {"pct": 40.0, "resets_at": _iso_at(now + 86400)},
+        }
+        entries = self._failed_post_reset_poll(harness, usage)
+        assert entries["1"].decision_value() is None
+        for _ in range(4):  # past unhealthy_ticks (3)
+            outcome = harness.tick_with_entries(entries)
+            assert outcome is TickOutcome.NO_ACTION
+            assert harness.engine._collect_escalated is False
+        assert "switch" not in harness.kinds()
+        assert harness.engine._unhealthy_ticks == 0
+        no_switch = [e for e in harness.events if e.kind == "no-switch"]
+        assert no_switch[-1].reason == "below-threshold"
+
+    def test_failed_post_reset_poll_over_line_on_7d_still_counts(self, harness):
+        """The hold rests on the windows that did not reset: one of them
+        over the line leaves the active unknown, counted as before."""
+        now = harness.clock.now
+        usage = {
+            "five_hour": {"pct": 30.0, "resets_at": _iso_at(now + 600)},
+            "seven_day": {"pct": 99.0, "resets_at": _iso_at(now + 86400)},
+        }
+        entries = self._failed_post_reset_poll(harness, usage)
+        harness.tick_with_entries(entries)
+        assert harness.engine._unhealthy_ticks == 1
+        no_switch = [e for e in harness.events if e.kind == "no-switch"]
+        assert no_switch[-1].reason == "active-usage-unknown"

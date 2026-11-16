@@ -2020,3 +2020,19 @@ class TestWindowRolled:
         assert store.entries(IDENT, models=("Fable",))["1"].decision_value() is None
         # A caller not gated on Fable is unaffected by its reset.
         assert store.entries(IDENT)["1"].decision_value() == usage
+
+    def test_unrolled_keeps_only_the_windows_that_did_not_reset(self, store, clock):
+        usage = self._usage(clock, reset5=600, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        clock.advance(1200)
+        entry = store.entries(IDENT)["1"]
+        assert entry.decision_value() is None
+        assert entry.unrolled == {"seven_day": usage["seven_day"]}
+
+    def test_unrolled_ends_at_the_trust_ceiling(self, store, clock):
+        usage = self._usage(clock, reset5=600, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        clock.advance(TRUST_MAX_AGE_S + 1)
+        assert store.entries(IDENT)["1"].unrolled is None
