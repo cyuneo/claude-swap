@@ -175,7 +175,8 @@ def _live_countdown(window: dict | str | None, now: float) -> str | None:
     The cached usage dict's ``countdown`` string is frozen at fetch time, so a
     stale (e.g. last-known-good) entry would show a wrong remaining time. Deriving
     it from the absolute ``resets_at`` keeps it correct between/without refetches.
-    Returns ``None`` when there's no ``resets_at`` or it has already passed.
+    Returns ``None`` when there's no ``resets_at`` or it has already passed,
+    and "<1m" for the last minute (never "0m" beside a live percentage).
     """
     ts = _resets_at_ts(window)
     if ts == float("inf"):
@@ -190,7 +191,7 @@ def _live_countdown(window: dict | str | None, now: float) -> str | None:
         return f"{days}d {hours}h"
     if hours > 0:
         return f"{hours}h {minutes}m"
-    return f"{minutes}m"
+    return f"{minutes}m" if minutes else "<1m"
 
 
 _WEEKLY_PERIOD_S = 7 * 86400  # weekly limits reset on a fixed 7-day cadence

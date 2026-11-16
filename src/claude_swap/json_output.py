@@ -55,7 +55,7 @@ def _window_to_json(entry: dict, fetched_at: float | None = None) -> dict:
     has reset since it was read (``fetched_at``) adds ``expired: true`` and,
     when the reading time is known, ``lastSeenAt``: its ``pct`` is then the
     last reading's, not current usage. No countdown is given once the stated
-    reset has passed (it would read "0m").
+    reset has passed (it would read "0m"), and "<1m" for its last minute.
     """
     out: dict = {"pct": entry["pct"]}
     if "resets_at" in entry:
@@ -67,6 +67,8 @@ def _window_to_json(entry: dict, fetched_at: float | None = None) -> dict:
     reset_ts = parse_reset_ts(entry.get("resets_at"))
     if reset_ts is not None and reset_ts <= now:
         out.pop("countdown", None)
+    elif out.get("countdown") == "0m":
+        out["countdown"] = "<1m"  # a live percentage never comes with "0m"
     if window_reset_passed(entry, now, fetched_at):
         out["expired"] = True
         if fetched_at is not None:

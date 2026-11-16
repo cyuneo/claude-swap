@@ -223,6 +223,15 @@ class TestExpiredWindows:
             assert "aheadOfPace" not in window
         assert out["fiveHour"]["pct"] == 100.0
 
+    def test_last_minute_is_less_than_a_minute_not_0m(self):
+        import time
+
+        now = time.time()
+        usage = {"five_hour": {"pct": 87.0, "resets_at": self._iso(now + 30)}}
+        out = usage_to_json(usage, now - 100)
+        assert out["fiveHour"]["countdown"] == "<1m"
+        assert "expired" not in out["fiveHour"]
+
     def test_live_and_read_after_reset_windows_are_not_expired(self):
         import time
 

@@ -129,6 +129,39 @@ class TestLiveIdentity:
         assert profile[0] == []
 
 
+class TestSlotForProfile:
+    """The slot a resolved identity belongs to, by the switch-time rules."""
+
+    DATA = {"accounts": {
+        "4": {"email": "u@example.com", "uuid": "uuid-u", "organizationUuid": "org-personal"},
+        "7": {"email": "u@example.com", "uuid": "uuid-u", "organizationUuid": "org-team"},
+    }}
+
+    def test_shared_uuid_across_orgs_is_picked_by_org(self):
+        team = {"uuid": "uuid-u", "email": "u@example.com", "organizationUuid": "org-team"}
+        assert li._slot_for_profile(self.DATA, team) == 7
+        personal = dict(team, organizationUuid="org-personal")
+        assert li._slot_for_profile(self.DATA, personal) == 4
+
+    def test_uuid_with_another_org_is_not_that_slot(self):
+        data = {"accounts": {"4": self.DATA["accounts"]["4"]}}
+        team = {"uuid": "uuid-u", "email": "u@example.com", "organizationUuid": "org-team"}
+        assert li._slot_for_profile(data, team) is None
+
+    def test_uuid_without_org_on_either_side_still_matches(self):
+        assert li._slot_for_profile(self.DATA, {"uuid": "uuid-u", "email": "u@example.com",
+                                                "organizationUuid": None}) == 4
+
+    def test_email_fallback_skips_a_slot_of_another_uuid(self):
+        # a recycled email: the slot's stored uuid is another account's
+        data = {"accounts": {"3": {"email": "r@example.com", "uuid": "uuid-old",
+                                   "organizationUuid": ""}}}
+        entry = {"uuid": "uuid-new", "email": "r@example.com", "organizationUuid": ""}
+        assert li._slot_for_profile(data, entry) is None
+        data["accounts"]["3"]["uuid"] = ""
+        assert li._slot_for_profile(data, entry) == 3
+
+
 class TestSurfaced:
     def test_status_json(self, split_home, profile):
         s = _no_usage(_switcher(split_home[0]))

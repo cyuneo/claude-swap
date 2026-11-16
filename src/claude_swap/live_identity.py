@@ -28,17 +28,32 @@ _logger = logging.getLogger(__name__)
 
 
 def _slot_for_profile(data: dict, entry: dict) -> int | None:
-    """Managed slot of a resolved identity: uuid first, then (email, org)
-    when the response carried an organization block."""
+    """Managed slot of a resolved identity, by the switch-time rules: a uuid
+    match whose org agrees when both sides have one (one user can be in
+    several orgs, so several slots may share a uuid: the org picks), then
+    (email, org) when the response carried an organization block, never a
+    slot whose stored uuid is another account's."""
     accounts = data.get("accounts", {})
-    uuid = entry.get("uuid")
-    if uuid:
-        for num, acct in accounts.items():
-            if (acct.get("uuid") or "").strip() == uuid:
-                return int(num)
+    uuid = (entry.get("uuid") or "").strip()
     email, org = entry.get("email"), entry.get("organizationUuid")
+    if uuid:
+        compatible = []
+        for num, acct in accounts.items():
+            if (acct.get("uuid") or "").strip() != uuid:
+                continue
+            own_org = acct.get("organizationUuid") or ""
+            if org and own_org and own_org != org:
+                continue
+            if org and own_org == org:
+                return int(num)
+            compatible.append(num)
+        if compatible:
+            return int(compatible[0])
     if email and org is not None:
         for num, acct in accounts.items():
+            own_uuid = (acct.get("uuid") or "").strip()
+            if uuid and own_uuid and own_uuid != uuid:
+                continue
             if (acct.get("email") == email
                     and (acct.get("organizationUuid") or "") == org):
                 return int(num)

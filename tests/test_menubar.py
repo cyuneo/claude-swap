@@ -385,6 +385,7 @@ def test_live_countdown_formats_from_resets_at():
     assert menubar._live_countdown({"resets_at": _iso(9 * 3600 + 5 * 60)}, _NOW) == "9h 5m"
     assert menubar._live_countdown({"resets_at": _iso(86400 + 19 * 3600)}, _NOW) == "1d 19h"
     assert menubar._live_countdown({"resets_at": _iso(34 * 60)}, _NOW) == "34m"
+    assert menubar._live_countdown({"resets_at": _iso(30)}, _NOW) == "<1m"  # never "0m"
 
 
 def test_live_countdown_none_when_passed_or_missing():
