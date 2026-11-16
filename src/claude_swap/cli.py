@@ -1300,12 +1300,17 @@ Examples:
             print(policy_path(root))
         elif action == "list":
             if getattr(args, "json", False):
+                from claude_swap.live_identity import live_identity
+
                 rows, block = _policy_view(switcher)
-                print(json.dumps(
-                    {"schemaVersion": 1, "path": str(policy_path(root)),
-                     "accounts": rows, "autoswitch": block},
-                    indent=2,
-                ))
+                payload = {"schemaVersion": 1, "path": str(policy_path(root)),
+                           "accounts": rows, "autoswitch": block}
+                # Additive, absent with no OAuth login: whose login the live
+                # credential is (at most one cached profile lookup).
+                live = live_identity(switcher)
+                if live is not None:
+                    payload["liveIdentity"] = live
+                print(json.dumps(payload, indent=2))
                 return
             rows = _policy_rows(switcher)
             if not rows:

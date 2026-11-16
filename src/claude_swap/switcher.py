@@ -6150,11 +6150,18 @@ class ClaudeAccountSwitcher:
     def _build_status_payload(self) -> dict:
         """Build the ``--status --json`` payload (no active / unmanaged / managed).
 
-        Additive ``configSplit`` (absent when clean): see ``_config_split``."""
+        Additive ``configSplit`` (absent when clean): see ``_config_split``.
+        Additive ``liveIdentity`` (absent with no OAuth login): see
+        ``live_identity.live_identity``."""
+        from claude_swap.live_identity import live_identity
+
         payload = self._build_status_payload_core()
         split = self._config_split()
         if split:
             payload["configSplit"] = split
+        live = live_identity(self)
+        if live is not None:
+            payload["liveIdentity"] = live
         return payload
 
     def _build_status_payload_core(self) -> dict:
