@@ -12,6 +12,7 @@ import threading
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 
 from claude_swap import macos_keychain
@@ -172,10 +173,23 @@ def _pace_marker(window: dict, fetched_at: float | None) -> str:
     return "  (ahead of pace)" if result and result.ahead else ""
 
 
+def _reset_line(window: dict, now: float) -> str:
+    """Body of a window that has reset since it was read: the old percentage
+    no longer describes it, so it is kept only as "(was N%)"."""
+    ts = poll_policy.parse_reset_ts(window.get("resets_at"))
+    assert ts is not None  # window_reset_passed only passes a parseable reset
+    clock = oauth.reset_clock_string(
+        datetime.fromtimestamp(ts, timezone.utc),
+        datetime.fromtimestamp(now, timezone.utc),
+    )
+    return f"{'—':>4}   reset  {clock:<12}  (was {window['pct']:.0f}%)"
+
+
 def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[str]:
     # Collect (label, body) rows first, then pad every label to the widest one so
     # per-model names (e.g. "Fable") don't shift the columns of the other lines.
     rows: list[tuple[str, str]] = []
+    now = time.time()
     spend = usage.get("spend")
     if spend:
         used = spend["used"]
@@ -188,6 +202,9 @@ def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[st
             rows.append(("$$", f"{pct:>3.0f}%   ${used:,.2f} / ${limit:,.2f}"))
     for label, w in (("5h", usage.get("five_hour")), ("7d", usage.get("seven_day"))):
         if w:
+            if poll_policy.window_reset_passed(w, now, fetched_at):
+                rows.append((label, _reset_line(w, now)))
+                continue
             # Pace only applies to the weekly (7d) window, never 5h (issue #125).
             marker = _pace_marker(w, fetched_at) if label == "7d" else ""
             cell = oauth.fresh_reset_strings(w)
@@ -199,6 +216,9 @@ def _format_usage_lines(usage: dict, fetched_at: float | None = None) -> list[st
     for w in usage.get("scoped") or []:
         # Per-model weekly limits (e.g. Fable). Flag ones at/over the limit so a
         # maxed model — the usual reason to switch — stands out.
+        if poll_policy.window_reset_passed(w, now, fetched_at):
+            rows.append((w["name"], _reset_line(w, now)))
+            continue
         marker = "  (!)" if w["pct"] >= 100 else _pace_marker(w, fetched_at)
         cell = oauth.fresh_reset_strings(w)
         if cell:

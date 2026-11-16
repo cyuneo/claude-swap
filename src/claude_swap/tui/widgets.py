@@ -18,6 +18,7 @@ from claude_swap import pace
 from claude_swap.json_output import USAGE_API_KEY
 from claude_swap.models import AccountSnapshot
 from claude_swap.oauth import FIVE_HOUR_LABEL
+from claude_swap.poll_policy import window_reset_passed
 from claude_swap.switcher import ERROR_NOTES
 from claude_swap.usage_store import STALE_OK_S
 from claude_swap.tui import data
@@ -109,9 +110,17 @@ def _pace_suffix(window: dict, fetched_at: float | None) -> str:
     return "(ahead of pace)" if result and result.ahead else ""
 
 
+def _reset_row(label: str, window: dict) -> tuple[str, None, str, str]:
+    """Row of a window that has reset since it was read: no current
+    percentage (the bar reads "usage unknown"), the old one kept as
+    "was N%" — the CLI's "reset … (was N%)"."""
+    suffix = f"reset · was {float(window['pct']):.0f}%"
+    return (label, None, suffix, suffix)
+
+
 def usage_rows(
     last_good: dict | None, now: float, fetched_at: float | None = None
-) -> list[tuple[str, float, str, str]]:
+) -> list[tuple[str, float | None, str, str]]:
     """(label, pct, suffix, suffix_full) rows mirroring the CLI's
     ``_format_usage_lines``.
 
@@ -122,11 +131,13 @@ def usage_rows(
     the CLI: spend, 5h, 7d, then per-model scoped windows (e.g. "Fable"),
     the latter marked ``(!)`` at/over their limit. The weekly (7d) and scoped
     rows also carry a "(ahead of pace)" marker when meaningfully ahead of the
-    week's expected usage (issue #125) — never the 5h row.
+    week's expected usage (issue #125) — never the 5h row. A window that has
+    reset since the reading has no percentage (None) and says
+    "reset · was N%" instead, with no marker.
     """
     if not isinstance(last_good, dict):
         return []
-    rows: list[tuple[str, float, str, str]] = []
+    rows: list[tuple[str, float | None, str, str]] = []
     spend = last_good.get("spend")
     if spend:
         amounts = f"${spend['used']:,.2f} / ${spend['limit']:,.2f}"
@@ -137,6 +148,9 @@ def usage_rows(
     for key, label in (("five_hour", FIVE_HOUR_LABEL), ("seven_day", "7d")):
         window = last_good.get(key)
         if window:
+            if window_reset_passed(window, now, fetched_at):
+                rows.append(_reset_row(label, window))
+                continue
             reset, reset_full = _reset_parts(window, now)
             suffix, suffix_full = reset or "", reset_full or ""
             if key == "seven_day":
@@ -146,6 +160,9 @@ def usage_rows(
                     suffix_full = f"{suffix_full}  {marker}" if suffix_full else marker
             rows.append((label, float(window["pct"]), suffix, suffix_full))
     for window in last_good.get("scoped") or []:
+        if window_reset_passed(window, now, fetched_at):
+            rows.append(_reset_row(window["name"], window))
+            continue
         pct = float(window["pct"])
         suffix, suffix_full = _reset_parts(window, now)
         suffix, suffix_full = suffix or "", suffix_full or ""
@@ -311,8 +328,13 @@ def mini_account_text(
         pct = float(window["pct"])
         if parts:
             text.append(" · ", style=palette.track)
-        color = palette.severity(pct)
         text.append(f"{label} ", style=palette.muted)
+        if window_reset_passed(window, now, fetched_at):
+            # Reset since the reading: same wording as the card's row.
+            text.append(f"reset (was {pct:.0f}%)", style=palette.muted)
+            parts += 1
+            continue
+        color = palette.severity(pct)
         text.append(f"{pct:.0f}%", style=f"{color} dim" if stale else color)
         if pct >= 100:
             reset = data.reset_text(window, now)
@@ -326,7 +348,7 @@ def mini_account_text(
     maxed = [
         w["name"]
         for w in (last_good.get("scoped") or [] if isinstance(last_good, dict) else [])
-        if float(w["pct"]) >= 100
+        if float(w["pct"]) >= 100 and not window_reset_passed(w, now, fetched_at)
     ]
     for name in maxed:
         if parts:

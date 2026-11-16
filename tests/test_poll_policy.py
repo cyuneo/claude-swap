@@ -433,3 +433,41 @@ class TestPerWindowUrgency:
             self._active(usage(80.0), usage(83.0), threshold=85.0, weekly_threshold=97.0)
             == 270.0
         )
+
+
+class TestWindowResetPassed:
+    """The shared "has this window rolled since it was read" check."""
+
+    def _window(self, ts: float) -> dict:
+        from datetime import datetime, timezone
+
+        return {"pct": 95.0, "resets_at": datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()}
+
+    def test_passed_after_the_reading(self):
+        from claude_swap.poll_policy import window_reset_passed
+
+        now = 1_700_000_000.0
+        assert window_reset_passed(self._window(now - 600), now, now - 1200)
+        assert window_reset_passed(self._window(now - 600), now)  # reading time unknown
+        assert not window_reset_passed(self._window(now + 600), now, now - 1200)
+
+    def test_reading_after_the_reset_has_not_passed(self):
+        from claude_swap.poll_policy import window_reset_passed
+
+        now = 1_700_000_000.0
+        assert not window_reset_passed(self._window(now - 600), now, now - 300)
+
+    def test_slack(self):
+        from claude_swap.poll_policy import window_reset_passed
+
+        now = 1_700_000_000.0
+        assert not window_reset_passed(self._window(now - 30), now, None, 60.0)
+        assert window_reset_passed(self._window(now - 90), now, None, 60.0)
+
+    def test_unknown_reset_never_passed(self):
+        from claude_swap.poll_policy import window_reset_passed
+
+        now = 1_700_000_000.0
+        assert not window_reset_passed(None, now)
+        assert not window_reset_passed({"pct": 5.0}, now)
+        assert not window_reset_passed({"pct": 5.0, "resets_at": "garbage"}, now)

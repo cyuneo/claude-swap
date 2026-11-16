@@ -203,6 +203,30 @@ def parse_reset_ts(resets_at: str | None) -> float | None:
         return None
 
 
+def window_reset_passed(
+    window: dict | None,
+    now: float,
+    fetched_at: float | None = None,
+    slack_s: float = 0.0,
+) -> bool:
+    """Whether one usage window has rolled over since it was read.
+
+    True once ``now`` is at least ``slack_s`` past the window's ``resets_at``
+    and that reset came after the reading (``fetched_at``, when known): a
+    reading taken after a reset already describes the new window, whatever
+    ``resets_at`` it carries. A window without a parseable ``resets_at`` never
+    counts as passed.
+    """
+    if not isinstance(window, dict):
+        return False
+    ts = parse_reset_ts(window.get("resets_at"))
+    if ts is None:
+        return False
+    if fetched_at is not None and ts <= fetched_at:
+        return False
+    return now >= ts + slack_s
+
+
 def plan_after_fetch(
     *,
     prev_interval_s: float | None,

@@ -828,6 +828,37 @@ class TestSettingsAndJson:
         rows = listed.doc()["accounts"]
         assert all(row["capacity"] is None for row in rows)
 
+    @pytest.mark.parametrize("listed", [1200], indirect=True)
+    def test_s3_7d_reset_since_the_reading_gives_null(self, listed):
+        # #2 was read 20 min ago at 95% of a week that reset 10 min ago: that
+        # reading says nothing about the new week's capacity.
+        now = time.time()
+        listed.switcher._usage_store.record(
+            {"2": FetchRecord(usage=_u(now, 30, 2, 95, -600 / H))},
+            {"2": ("u2@example.com", "")},
+        )
+        rows = {row["number"]: row for row in listed.doc()["accounts"]}
+        assert rows["2"]["capacity"] is None
+        assert rows["1"]["capacity"] is not None  # its week has not reset
+        # The last reading's own figures ride along, additive.
+        assert rows["2"]["lastUsage5h"] == 30
+        assert rows["2"]["lastUsage7d"] == 95
+        assert rows["2"]["usage7d"] is None
+        assert rows["1"]["lastUsage7d"] == 88
+
+    @pytest.mark.parametrize("listed", [1200], indirect=True)
+    def test_s3_rolled_5h_is_not_a_limit(self, listed):
+        # #2 read 20 min ago at 99% of a 5h window that reset 10 min ago,
+        # its fetches refused since: not over the line, just unknown.
+        now = time.time()
+        ident = {"2": ("u2@example.com", "")}
+        store = listed.switcher._usage_store
+        store.record({"2": FetchRecord(usage=_u(now, 99, -600 / H, 10, 30))}, ident)
+        store.record({"2": FetchRecord(error="http-403")}, ident)
+        row = next(r for r in listed.doc()["accounts"] if r["number"] == "2")
+        assert row["usage5h"] is None and row["lastUsage5h"] == 99
+        assert row["state"] != "limit" and row["blockedWindow"] is None
+
 
 # ---------------------------------------------------------------------------
 # Plan-based starting ratio (saved oauthAccount plan fields, never credentials)

@@ -724,7 +724,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         read_status,
         redact_emails,
     )
-    from claude_swap.poll_policy import parse_reset_ts
+    from claude_swap.poll_policy import parse_reset_ts, window_reset_passed
     from claude_swap.settings import (
         load_settings,
         normalize_paused_until,
@@ -763,6 +763,13 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         if not isinstance(window, dict):
             return None
         return parse_reset_ts(window.get("resets_at"))
+
+    def last_pct(last_good: dict | None, key: str) -> float | None:
+        window = (last_good or {}).get(key)
+        if not isinstance(window, dict):
+            return None
+        pct = window.get("pct")
+        return pct if isinstance(pct, (int, float)) else None
 
     service = read_status(root)
     if service is not None:
@@ -876,10 +883,17 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             ratio_state, was_at_risk = wcap.load_entry(
                 state, policy_key(acc.email, acc.org_uuid or "")
             )
+            # A 7d window that reset since the reading no longer says how
+            # much of the week is left.
             reading = (
                 usage.last_good
                 if usage.age_s is not None
                 and usage.age_s <= wcap.READING_MAX_AGE_S
+                and not window_reset_passed(
+                    (usage.last_good or {}).get("seven_day"),
+                    now,
+                    usage.fetched_at,
+                )
                 else None
             )
             ac = wcap.account_capacity(
@@ -917,6 +931,10 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
             "paceDay": st.pace_day,
             "resetsAt5h": reset_ts(usage.last_good, "five_hour"),
             "resetsAt7d": reset_ts(usage.last_good, "seven_day"),
+            # The last reading's own figures, also once usage5h/usage7d are
+            # null for it (e.g. its window has reset since).
+            "lastUsage5h": last_pct(usage.last_good, "five_hour"),
+            "lastUsage7d": last_pct(usage.last_good, "seven_day"),
             "usageAgeSeconds": (
                 round(usage.age_s, 1) if usage.age_s is not None else None
             ),
@@ -957,6 +975,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
                     else "weekly"
                 ),
                 "resetsAt5h": None, "resetsAt7d": None,
+                "lastUsage5h": None, "lastUsage7d": None,
                 "usageAgeSeconds": None, "lastError": None,
                 "quarantined": None, "switchable": False,
                 "capacity": None,

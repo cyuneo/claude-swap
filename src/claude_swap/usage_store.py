@@ -45,6 +45,7 @@ from claude_swap.poll_policy import (
     RESET_SLACK_S,
     SERVE_TTL_S,
     parse_reset_ts,
+    window_reset_passed,
 )
 from claude_swap.settings import atomic_write_json
 
@@ -319,6 +320,11 @@ class UsageEntry:
     # for one recorded as a login, that the setup-token replaced the login.
     setup_token: bool = False
     setup_token_mismatch: bool = False
+    # A window of ``last_good`` has reset since it was read, and no window
+    # that has not reset still blocks the account: the reading no longer
+    # bounds what the account can do, so decisions treat it as unknown.
+    # Computed by UsageStore.entries().
+    window_rolled: bool = False
 
     def fresh(self, now: float, ttl: float = SERVE_TTL_S) -> bool:
         return self.fetched_at is not None and (now - self.fetched_at) <= ttl
@@ -398,8 +404,9 @@ class UsageEntry:
         """The ``dict | sentinel | None`` value switch decisions run on.
 
         Sentinel wins; else last-good while it is recent enough to trust
-        (≤ ``STALE_OK_S``, or ``trust_extended`` for deliberate staleness);
-        else None (unknown). Display code reads ``last_good``/``age_s``
+        (≤ ``STALE_OK_S``, or ``trust_extended`` for deliberate staleness)
+        and no window in it has rolled over since (``window_rolled``); else
+        None (unknown). Display code reads ``last_good``/``age_s``
         directly instead — it may show older data, annotated with its age.
         """
         if self.sentinel is not None:
@@ -408,6 +415,7 @@ class UsageEntry:
             self.last_good is not None
             and self.age_s is not None
             and (self.age_s <= STALE_OK_S or self.trust_extended)
+            and not self.window_rolled
         ):
             return self.last_good
         return None
@@ -514,6 +522,34 @@ def _earliest_reset(last_good: dict | None, models: tuple[str, ...] = ()) -> flo
         if (ts := parse_reset_ts(resets_at)) is not None
     ]
     return min(resets) if resets else None
+
+
+def _window_rolled(
+    last_good: dict | None,
+    now: float,
+    reading_at: float | None,
+    models: tuple[str, ...] = (),
+) -> bool:
+    """Whether a relevant window of ``last_good`` reset after the reading
+    and that reset can change a decision.
+
+    Judged per window, against the reading time: only a window whose reset
+    falls after ``reading_at`` and at least ``RESET_SLACK_S`` before ``now``
+    has rolled (the same grace the planner gives its post-reset poll, so a
+    healthy account does not go unknown in the seconds before that poll).
+    A window still at 100% that has not reset keeps the account blocked
+    whatever the rolled ones now read, so the reading stays valid: an
+    account exhausted on 7d stays blocked when its 5h window rolls.
+    """
+    rolled = False
+    for _, pct, resets_at in oauth.relevant_windows(last_good, models):
+        if window_reset_passed(
+            {"resets_at": resets_at}, now, reading_at, RESET_SLACK_S
+        ):
+            rolled = True
+        elif pct >= 100.0:
+            return False
+    return rolled
 
 
 def _rate_limited_trust_ok(
@@ -940,6 +976,14 @@ class UsageStore:
             last_attempt_at = _num_or_none(row.get("lastAttemptAt"))
             claim_until = _num_or_none(row.get("claimUntil"))
             held_until = _num_or_none(row.get("heldUntil"))
+            # A window that reset since the reading ends trust in it outright
+            # (unless a window that has not reset still blocks the account).
+            rolled = _window_rolled(
+                last_good if isinstance(last_good, dict) else None,
+                now,
+                (now - age_s) if age_s is not None else None,
+                models,
+            )
             # Strict < mirrors due_candidate: at nextPollAt the entry is due,
             # its staleness no longer scheduler-chosen. A live claim keeps the
             # trust bridge up: when another collector just won the fetch, this
@@ -960,7 +1004,9 @@ class UsageStore:
                     models,
                 )
             else:
-                within_ceiling = age_s is not None and age_s <= TRUST_MAX_AGE_S
+                within_ceiling = (
+                    age_s is not None and age_s <= TRUST_MAX_AGE_S and not rolled
+                )
             live_claim = _live_claim(claim_until, last_attempt_at, now)
             # A live hold is deliberate staleness as well: another machine
             # polls this account and hands its readings over, so between two
@@ -992,6 +1038,7 @@ class UsageStore:
                 trust_extended=trust_extended,
                 claim_until=claim_until,
                 held_until=held_until,
+                window_rolled=rolled,
             )
         return out
 

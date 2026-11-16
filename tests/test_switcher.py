@@ -7002,16 +7002,59 @@ class TestFormatUsageLines:
         lines = _format_usage_lines(usage)
         assert lines == ["5h:   7%   resets 20:39         in 1h 30m"]
 
-    def test_seven_day_ahead_of_pace_marker(self):
+    def test_seven_day_ahead_of_pace_marker(self, monkeypatch):
         # 1 day elapsed of the week (resets_at 6 days out), 50% used -> far
         # ahead of the ~14% expected at that point (issue #125).
         from datetime import datetime, timedelta, timezone
 
         now = 1_700_000_000.0
+        # Read at `now`: the window has not reset yet.
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
         resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=6)
         usage = {"seven_day": {"pct": 50.0, "resets_at": resets_at.isoformat()}}
         line = _format_usage_lines(usage, now)[0]
         assert "(ahead of pace)" in line
+
+    @staticmethod
+    def _iso(ts: float) -> str:
+        from datetime import datetime, timezone
+
+        return datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+
+    def test_passed_window_shows_reset_with_old_pct(self, monkeypatch):
+        now = 1_700_000_000.0
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
+        usage = {
+            "five_hour": {"pct": 95.0, "resets_at": self._iso(now - 600)},
+            "seven_day": {"pct": 40.0, "resets_at": self._iso(now + 86400)},
+        }
+        five, seven = _format_usage_lines(usage, now - 1200)
+        assert "reset" in five and "(was 95%)" in five
+        assert "in 0m" not in five and "95%   resets" not in five
+        assert "40%   resets" in seven
+
+    def test_passed_windows_carry_no_markers(self, monkeypatch):
+        now = 1_700_000_000.0
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
+        usage = {
+            # A weekly window read 1 day in at 50% (ahead of pace), reset since.
+            "seven_day": {"pct": 50.0, "resets_at": self._iso(now - 60)},
+            "scoped": [
+                {"name": "Fable", "pct": 100.0, "resets_at": self._iso(now - 60)},
+            ],
+        }
+        seven, fable = _format_usage_lines(usage, now - 86400)
+        assert "(was 50%)" in seven and "pace" not in seven
+        assert "(was 100%)" in fable and "(!)" not in fable
+
+    def test_reading_after_the_reset_keeps_the_live_line(self, monkeypatch):
+        # The reading was taken after the stated reset: it describes the new
+        # window, so its percentage is current.
+        now = 1_700_000_000.0
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
+        usage = {"five_hour": {"pct": 12.0, "resets_at": self._iso(now - 600)}}
+        line = _format_usage_lines(usage, now - 300)[0]
+        assert "12%   resets" in line and "was" not in line
 
     def test_five_hour_never_shows_pace_marker(self):
         # Pace applies only to weekly windows, never the 5h one (issue #125).
@@ -7023,10 +7066,12 @@ class TestFormatUsageLines:
         line = _format_usage_lines(usage, now)[0]
         assert "pace" not in line
 
-    def test_scoped_ahead_of_pace_marker_when_under_limit(self):
+    def test_scoped_ahead_of_pace_marker_when_under_limit(self, monkeypatch):
         from datetime import datetime, timedelta, timezone
 
         now = 1_700_000_000.0
+        # Read at `now`: the window has not reset yet.
+        monkeypatch.setattr("claude_swap.switcher.time.time", lambda: now)
         resets_at = datetime.fromtimestamp(now, tz=timezone.utc) + timedelta(days=6)
         usage = {"scoped": [{"name": "Fable", "pct": 50.0, "resets_at": resets_at.isoformat()}]}
         line = _format_usage_lines(usage, now)[0]

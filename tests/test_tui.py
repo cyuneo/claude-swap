@@ -545,6 +545,40 @@ class TestUsageRows:
         assert " · " in spend[3]
         assert spend[3].index(" · ") < spend[3].index("$12.50")
 
+    def test_passed_window_has_no_pct_and_says_was(self):
+        from claude_swap.tui.widgets import usage_rows
+
+        now = time.time()
+        last_good = {
+            "five_hour": {"pct": 95.0, "resets_at": _iso_in(-600)},
+            "seven_day": {"pct": 40.0, "resets_at": _iso_in(86400)},
+            "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(-600)}],
+        }
+        five, seven, fable = usage_rows(last_good, now, now - 1200)
+        assert five == ("5h", None, "reset · was 95%", "reset · was 95%")
+        assert seven[1] == 40.0 and seven[2].startswith("resets ")
+        assert fable[1] is None and "(!)" not in fable[2] and "was 100%" in fable[2]
+        # Read after the stated reset: the percentage is current.
+        assert usage_rows(last_good, now, now - 300)[0][1] == 95.0
+
+    def test_mini_row_passed_window_says_reset(self):
+        from claude_swap.tui.widgets import mini_account_text
+
+        now = time.time()
+        entry = UsageEntry(
+            last_good={
+                "five_hour": {"pct": 95.0, "resets_at": _iso_in(-600)},
+                "seven_day": {"pct": 40.0, "resets_at": _iso_in(86400)},
+                "scoped": [{"name": "Fable", "pct": 100.0, "resets_at": _iso_in(-600)}],
+            },
+            fetched_at=now - 1200,
+            age_s=1200.0,
+        )
+        text = mini_account_text(make_account(2, entry=entry), now).plain
+        assert "5h reset (was 95%)" in text
+        assert "7d 40%" in text
+        assert "Fable (!)" not in text
+
     def test_no_data_no_rows(self):
         from claude_swap.tui.widgets import usage_rows
 

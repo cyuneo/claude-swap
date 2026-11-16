@@ -1926,3 +1926,97 @@ class TestMergedReading:
         store.adopt({"1": (self.SCOPED, 0.0)}, IDENT)  # import-usage: whole
         clock.advance(1.0)
         assert store.entries(IDENT, ("Fable",))["1"].age_s == 1.0
+
+
+def _iso_at(ts: float) -> str:
+    from datetime import datetime, timezone
+
+    return (
+        datetime.fromtimestamp(ts, tz=timezone.utc)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
+
+
+class TestWindowRolled:
+    """A window that reset since the reading ends decision trust in it, per
+    window and against the reading time; a window that has not reset and
+    still blocks the account keeps the reading valid."""
+
+    def _usage(self, clock, *, reset5, reset7, pct5=95.0, pct7=40.0, scoped=None):
+        usage = {
+            "five_hour": {"pct": pct5, "resets_at": _iso_at(clock.now + reset5)},
+            "seven_day": {"pct": pct7, "resets_at": _iso_at(clock.now + reset7)},
+        }
+        if scoped is not None:
+            usage["scoped"] = scoped
+        return usage
+
+    def test_passed_reset_ends_failure_trust(self, store, clock):
+        usage = self._usage(clock, reset5=600, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        clock.advance(1200)  # 5h reset passed by 600s, well past the slack
+        entry = store.entries(IDENT)["1"]
+        assert entry.window_rolled
+        assert not entry.trust_extended
+        assert entry.decision_value() is None
+        assert entry.last_good == usage  # still there for display
+
+    def test_inside_reset_slack_stays_trusted(self, store, clock):
+        from claude_swap.poll_policy import RESET_SLACK_S
+
+        usage = self._usage(clock, reset5=600, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        clock.advance(600 + RESET_SLACK_S / 2)
+        entry = store.entries(IDENT)["1"]
+        assert not entry.window_rolled
+        assert entry.decision_value() == usage
+
+    def test_passed_reset_ends_fresh_trust_too(self, store, clock):
+        usage = self._usage(clock, reset5=100, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        clock.advance(200)  # age < STALE_OK_S, reset+slack passed
+        entry = store.entries(IDENT)["1"]
+        assert entry.age_s < STALE_OK_S
+        assert entry.decision_value() is None
+
+    def test_future_resets_keep_the_hour_ceiling(self, store, clock):
+        usage = self._usage(clock, reset5=7200, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        clock.advance(1800)
+        entry = store.entries(IDENT)["1"]
+        assert not entry.window_rolled
+        assert entry.decision_value() == usage
+
+    def test_exhausted_7d_stays_blocked_when_5h_rolls(self, store, clock):
+        usage = self._usage(clock, reset5=600, reset7=86400, pct5=40.0, pct7=100.0)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.set_poll_plan({"1": (clock.now + 3600.0, 3600.0)}, IDENT)
+        store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        clock.advance(1200)
+        entry = store.entries(IDENT)["1"]
+        assert not entry.window_rolled
+        assert entry.decision_value() == usage
+
+    def test_reset_before_the_reading_does_not_roll(self, store, clock):
+        # A reading taken after a window's stated reset already describes the
+        # new window; the stale resets_at must not make it unknown.
+        usage = self._usage(clock, reset5=-120, reset7=86400)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        clock.advance(10)
+        entry = store.entries(IDENT)["1"]
+        assert not entry.window_rolled
+        assert entry.decision_value() == usage
+
+    def test_scoped_window_reset_rolls_for_scoped_callers(self, store, clock):
+        scoped = [{"name": "Fable", "pct": 80.0, "resets_at": _iso_at(clock.now + 600)}]
+        usage = self._usage(clock, reset5=7200, reset7=86400, pct5=10.0, scoped=scoped)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-403")}, IDENT)
+        clock.advance(1200)
+        assert store.entries(IDENT, models=("Fable",))["1"].decision_value() is None
+        # A caller not gated on Fable is unaffected by its reset.
+        assert store.entries(IDENT)["1"].decision_value() == usage

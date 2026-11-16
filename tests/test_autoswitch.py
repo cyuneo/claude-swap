@@ -7443,3 +7443,48 @@ class TestWeeklyThreshold:
         h.engine.apply_threshold(72.0)
         assert h.switcher._poll_inputs_override == (72.0, 97.0, ())
         assert h.engine.settings.weekly_threshold == 97.0
+
+
+class TestRolledWindowIsNotALimit:
+    """A stored reading whose window has reset since is no evidence the
+    account is still over its line, unless a window that has not reset
+    still blocks it."""
+
+    IDENT = {
+        "1": ("a@example.com", ""),
+        "2": ("b@example.com", ""),
+        "3": ("c@example.com", ""),
+    }
+
+    def _entries(self, h, active_usage):
+        store = h.switcher._usage_store
+        store.record({"1": FetchRecord(usage=active_usage)}, self.IDENT)
+        store.record({"1": FetchRecord(error="http-403")}, self.IDENT)
+        h.clock.advance(1200)  # the 5h window below reset 600s ago
+        store.record(
+            {"2": FetchRecord(usage=_usage(10)), "3": FetchRecord(usage=_usage(20))},
+            self.IDENT,
+        )
+        return store.entries(self.IDENT)
+
+    def test_rolled_5h_reads_unknown_not_over_threshold(self, harness):
+        reset5 = _iso_at(harness.clock.now + 600)
+        entries = self._entries(harness, _usage(95, reset5))
+        outcome = harness.tick_with_entries(entries)
+        assert outcome is TickOutcome.NO_ACTION
+        assert "switch" not in harness.kinds()
+        no_switch = [e for e in harness.events if e.kind == "no-switch"]
+        assert no_switch and no_switch[-1].reason == "active-usage-unknown"
+
+    def test_exhausted_7d_still_switches_when_5h_rolled(self, harness):
+        now = harness.clock.now
+        usage = {
+            "five_hour": {"pct": 40.0, "resets_at": _iso_at(now + 600)},
+            "seven_day": {"pct": 100.0, "resets_at": _iso_at(now + 86400)},
+        }
+        entries = self._entries(harness, usage)
+        assert entries["1"].decision_value() == usage
+        outcome = harness.tick_with_entries(entries)
+        assert outcome is TickOutcome.SWITCHED
+        switch = [e for e in harness.events if e.kind == "switch"]
+        assert switch and switch[-1].trigger != "failover"
