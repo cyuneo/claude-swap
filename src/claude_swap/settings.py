@@ -58,9 +58,14 @@ class AutoSwitchSettings:
     cooldown_seconds: float = 300.0
     # After the user switches by hand (cswap switch, the side bar, the phone),
     # the engine leaves that account alone this long, as in a cooldown: no
-    # proactive, consume-first, reserve-return or schedule move. Escapes
-    # (at-limit, policy-limit, failover) still leave at once. 0 = off.
+    # consume-first, reserve-return, schedule or spread move. Escapes
+    # (at-limit, policy-limit, failover) still leave at once, and so does a
+    # crossed line unless manual_hold_respects_line is off. 0 = off.
     manual_hold_seconds: float = 7200.0
+    # The hold yields to the account's own line: over its max, weekly or
+    # burn-rate line it leaves as without a hold. False = the hold keeps it
+    # until a limit escape (the old behaviour). A spread round always waits.
+    manual_hold_respects_line: bool = True
     hysteresis_pct: float = 10.0
     strategy: str = "best"  # "best" (most headroom) or "consume-first" (soonest weekly reset)
     # Which account is the reserve: "manual" (each account's own --reserve
@@ -175,6 +180,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "manualHoldSeconds", "manual_hold_seconds", "float", 0.0, 86400.0,
             help="After a manual switch, seconds before auto-switch may move away by choice (0: off)",
+        ),
+        SettingSpec(
+            "autoswitch", "manualHoldRespectsLine", "manual_hold_respects_line", "bool",
+            help="A manual hold still leaves once the account crosses its max, weekly or burn-rate line (false: only at the limit)",
         ),
         SettingSpec(
             "autoswitch", "hysteresisPct", "hysteresis_pct", "float", 0.0, 50.0,

@@ -1088,8 +1088,21 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         None,
     )
     manual_hold_until = manual_hold_end(
-        history, active_number, settings.manual_hold_seconds, now
+        history, active_number, settings.manual_hold_seconds, now,
+        released_at=state.get("holdReleasedAt"),
     )
+    # Whether that hold kept the account over its line on the engine's last
+    # tick: {window, pct, line} from the status file, else null.
+    manual_hold_line_crossed = None
+    if (
+        manual_hold_until is not None
+        and service is not None
+        and not service["stale"]
+        and service.get("reason") == "manual-hold"
+        and str(service.get("active")) == active_number
+        and isinstance(service.get("lineCrossed"), dict)
+    ):
+        manual_hold_line_crossed = service["lineCrossed"]
 
     # The engine's line for the account it last ticked on; after a switch it
     # says nothing about the account active now.
@@ -1142,6 +1155,8 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         "cooldownUntil": cooldown_until,
         "manualHoldUntil": manual_hold_until,
         "manualHoldSeconds": settings.manual_hold_seconds,
+        "manualHoldLineCrossed": manual_hold_line_crossed,
+        "manualHoldRespectsLine": settings.manual_hold_respects_line,
         "nextCandidate": next_candidate,
         "excluded": excluded,
         "service": service,
@@ -1523,6 +1538,7 @@ Examples:
   cswap auto --pause 2h            # running loop keeps polling, never switches
   cswap auto --pause               # same, until --resume
   cswap auto --resume
+  cswap auto --release-hold        # end the hold after your own switch, stay put
 
 Defaults live in settings.json in the backup root; flags override them.
         """,
@@ -1663,6 +1679,14 @@ Defaults live in settings.json in the backup root; flags override them.
         action="store_true",
         help="End a pause (clears autoswitch.pausedUntil) and exit",
     )
+    pause_group.add_argument(
+        "--release-hold",
+        action="store_true",
+        help=(
+            "End the manual hold on the active account (the one after your "
+            "own switch) without switching, and exit"
+        ),
+    )
     parser.add_argument(
         "--debug",
         action="store_true",
@@ -1672,6 +1696,9 @@ Defaults live in settings.json in the backup root; flags override them.
 
     if args.pause is not None or args.resume:
         _pause_command(parser, args)
+        return
+    if args.release_hold:
+        _release_hold_command(args)
         return
 
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
@@ -1686,7 +1713,14 @@ Defaults live in settings.json in the backup root; flags override them.
     def human_emit(event: AutoSwitchEvent) -> None:
         stamp = _time.strftime("%H:%M:%S")
         line = event.human()
-        if not repeated.should_print(event.kind, line):
+        quiet = {}
+        if getattr(event, "reason", None) == "manual-hold":
+            # A hold keeping a move back is said again every 5 minutes, not
+            # every half hour; over the line its numbers move every tick, so
+            # the repeat is judged on whether the line is crossed instead.
+            crossed = event.line_crossed is not None
+            quiet = {"key": f"manual-hold:{crossed}", "every": 300.0}
+        if not repeated.should_print(event.kind, line, **quiet):
             return
         if event.kind == "switch":
             line = accent(line)
@@ -1831,6 +1865,48 @@ def _pause_command(parser: argparse.ArgumentParser, args) -> None:
             parser.error(f"duration too long: '{args.pause}'")
         set_setting(root, "autoswitch.pausedUntil", repr(round(until, 3)))
         print(f"{accent('Auto-switch paused')} until {stamp}")
+    except ClaudeSwitchError as e:
+        error(f"Error: {e}")
+        sys.exit(1)
+
+
+def _release_hold_command(args) -> None:
+    """`cswap auto --release-hold`: record in autoswitch_state.json
+    (``holdReleasedAt``, under the engine's state lock) that the hold after
+    the user's own switch is over, print one line, exit. Nothing switches;
+    the running engine sees it at its next tick."""
+    import time as _time
+
+    from claude_swap.autoswitch import STATE_FILENAME
+    from claude_swap.autoswitch_files import manual_hold_end, read_history
+    from claude_swap.locking import FileLock
+    from claude_swap.settings import atomic_write_json, load_settings
+
+    try:
+        switcher = ClaudeAccountSwitcher(debug=args.debug)
+        _guard_root(switcher)
+        root = switcher.backup_dir
+        active = switcher.current_account_number()
+        hold = load_settings(root).manual_hold_seconds
+        path = root / STATE_FILENAME
+        with FileLock(root / ".autoswitch_state.lock"):
+            try:
+                state = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                state = {}
+            if not isinstance(state, dict):
+                state = {}
+            now = _time.time()
+            end = manual_hold_end(
+                read_history(root, limit=20), active, hold, now,
+                released_at=state.get("holdReleasedAt"),
+            )
+            if end is None:
+                print(dimmed("No manual hold to release"))
+                return
+            state["holdReleasedAt"] = now
+            atomic_write_json(path, state)
+        print(f"{accent('Manual hold released')} on #{active}")
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
         sys.exit(1)
@@ -2082,7 +2158,12 @@ class QuietRepeats:
         self._loud: tuple[str, str] | None = None  # the last other line
         self._loud_this_tick = False
 
-    def should_print(self, kind: str, text: str) -> bool:
+    def should_print(
+        self, kind: str, text: str, *, key: str | None = None,
+        every: float | None = None,
+    ) -> bool:
+        """``key`` stands in for ``text`` when deciding a repeat (a line whose
+        numbers move every tick), and ``every`` replaces the heartbeat."""
         # The routine lines print again once things change: another switch,
         # error or limit line than the last one, or a tick without any after
         # one (it is over). The same line every tick changes nothing.
@@ -2099,9 +2180,14 @@ class QuietRepeats:
             self._loud_this_tick = False
         now = self.clock()
         last = self._last.get(kind)
-        if last is not None and last[0] == text and now - last[1] < self.every:
+        same = text if key is None else key
+        if (
+            last is not None
+            and last[0] == same
+            and now - last[1] < (self.every if every is None else every)
+        ):
             return False
-        self._last[kind] = (text, now)
+        self._last[kind] = (same, now)
         return True
 
 
@@ -2198,6 +2284,7 @@ Commands:
   %(prog)s auto                       auto-switch when nearing rate limits
   %(prog)s auto --pause [30m|2h|1d|forever]  pause a running auto-switch
   %(prog)s auto --resume              resume it
+  %(prog)s auto --release-hold        end the hold after a manual switch
   %(prog)s config [set KEY VALUE]     show or change settings (settings.json)
   %(prog)s unclaimed [--purge ID]     list or drop stashed credential entries
   %(prog)s export <path>              export accounts

@@ -234,13 +234,25 @@ class TestTonight:
             })
         assert not _switches(h) and h.engine._burn_escape is False
 
-    def test_a_manual_hold_stands_even_with_100_in_reach(self, temp_home):
+    def test_a_manual_hold_yields_to_the_burn_rate_line(self, temp_home):
         h = _harness(temp_home)
+        with patch.object(h.engine, "_manual_hold_until", return_value=h.clock.now + H):
+            switched = _run_timeline(h, observed=False)
+        # the same early move as without a hold
+        assert switched == [(15, 70.0)]
+        assert [s.trigger for s in _switches(h)] == ["proactive"]
+
+    def test_a_hold_that_ignores_the_line_stands_even_with_100_in_reach(self, temp_home):
+        h = _harness(temp_home, manual_hold_respects_line=False)
         with patch.object(h.engine, "_manual_hold_until", return_value=h.clock.now + H):
             switched = _run_timeline(h, observed=False)
         # no early move; only the documented limit escape at a true 100%
         assert switched == [(21, 100.0)]
         assert [s.trigger for s in _switches(h)] == ["at-limit"]
+        held = [e for e in h.events if isinstance(e, NoSwitchEvent)
+                and e.reason == "manual-hold"]
+        assert held and all(e.line_crossed is not None for e in held)
+        assert "line crossed: 5h " in held[0].detail
 
 
 class TestSlowAndJitter:

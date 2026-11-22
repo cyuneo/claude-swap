@@ -34,6 +34,7 @@ from claude_swap.autoswitch_files import (
     read_history,
     read_status,
     status_path,
+    write_status,
 )
 from claude_swap.exceptions import ConfigError
 from claude_swap.settings import (
@@ -48,7 +49,7 @@ from tests.test_autoswitch import EngineHarness
 STATUS_KEYS = {
     "schemaVersion", "pid", "startedAt", "lastTickAt", "nextTickAt",
     "outcome", "trigger", "reason", "detail", "active", "paused", "settings",
-    "effectiveLine", "liveStore",
+    "effectiveLine", "liveStore", "lineCrossed",
 }
 
 
@@ -422,6 +423,7 @@ class TestPolicyListAutoswitch:
             "settingsMtime",
             "lastSwitch", "cooldownUntil", "nextCandidate", "excluded",
             "service", "history", "manualHoldUntil", "manualHoldSeconds",
+            "manualHoldLineCrossed", "manualHoldRespectsLine",
             "windowCapacity", "capacityDefaultRatio", "atRisk",
             "burnRateLine", "spreadSteps", "effectiveLine",
             "burnRateLineStored", "spreadStepsStored",
@@ -523,6 +525,24 @@ class TestPolicyListAutoswitch:
         set_setting(root, "autoswitch.manualHoldSeconds", 0)
         append_history(root, from_number=1, to_number=3, trigger="manual", at=now)
         assert self._doc(capsys)["autoswitch"]["manualHoldUntil"] is None  # off
+
+    def test_manual_hold_line_crossed_from_a_fresh_held_tick(self, fleet, capsys):
+        root = fleet.switcher.backup_dir
+        now = time.time()
+        append_history(root, from_number=1, to_number=3, trigger="manual", at=now - 10)
+        crossed = {"window": "5h", "pct": 91.0, "line": 90.0}
+        write_status(root, {
+            "lastTickAt": now, "reason": "manual-hold", "active": "3",
+            "lineCrossed": crossed, "settings": {"intervalSeconds": 60},
+        })
+        block = self._doc(capsys)["autoswitch"]
+        assert block["manualHoldLineCrossed"] == crossed
+        assert block["manualHoldRespectsLine"] is True
+        write_status(root, {
+            "lastTickAt": now - 3600, "reason": "manual-hold", "active": "3",
+            "lineCrossed": crossed, "settings": {"intervalSeconds": 60},
+        })
+        assert self._doc(capsys)["autoswitch"]["manualHoldLineCrossed"] is None  # stale
 
     def test_state_only_last_switch_from_older_engine(self, fleet, capsys):
         now = time.time()

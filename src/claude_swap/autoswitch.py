@@ -540,9 +540,15 @@ class NoSwitchEvent(AutoSwitchEvent):
     kind: ClassVar[str] = "no-switch"
     reason: str
     detail: str = ""
+    # A hold over the active account's line: {window, pct, line}, the real
+    # reading against the line in effect. Only on manual-hold.
+    line_crossed: dict | None = None
 
     def _fields(self) -> dict:
-        return {"reason": self.reason, "detail": self.detail}
+        fields = {"reason": self.reason, "detail": self.detail}
+        if self.line_crossed is not None:
+            fields["lineCrossed"] = dict(self.line_crossed)
+        return fields
 
     def human(self) -> str:
         return f"no switch: {self.reason}" + (f" ({self.detail})" if self.detail else "")
@@ -1161,6 +1167,13 @@ class AutoSwitchEngine:
         self._burn_escape = False
         # This tick is the last one that can leave before the wall.
         self._burn_last_chance = False
+        # The active account with only its own lines lowered (burn rate, not
+        # a spread round), the points each window was raised by, and whether
+        # this tick's departure crossed such a line (a manual hold yields).
+        self._line_value: dict | str | None = None
+        self._line_margins: dict[str, float] = {}
+        self._line_crossed = False
+        self._line_crossed_note: dict | None = None
         # Whether this tick's collection already refetched every candidate.
         self._collect_escalated = False
         self._line_info: dict = {}
@@ -1936,6 +1949,8 @@ class AutoSwitchEngine:
         now = self._collected_at if now is None else now
         self._burn_escape = False
         self._burn_last_chance = False
+        self._line_crossed = False
+        self._line_crossed_note = None
         if not self._burn_loaded:
             self._load_burn_state(now)
         if learn and current != self._burn_active:
@@ -2133,6 +2148,18 @@ class AutoSwitchEngine:
             "spreadSteps": list(steps),
         }
 
+        def raised(value: dict, add5: float, add7: float) -> dict:
+            new = dict(value)
+            for key, add in (("five_hour", add5), ("seven_day", add7)):
+                w = value.get(key)
+                if add > 0 and isinstance(w, dict) and isinstance(w.get("pct"), (int, float)):
+                    pct = float(w["pct"])
+                    if pct < 100.0:
+                        # Short of 100: a projection is not a real limit, so
+                        # the trigger stays a departure, never "at-limit".
+                        new[key] = dict(w, pct=min(pct + add, 99.99))
+            return new
+
         projected = dict(usage)
         active_value = usage.get(current)
         active_room = oauth.account_headroom(
@@ -2161,16 +2188,19 @@ class AutoSwitchEngine:
                     add5, add7 = spread_margin.get(n, 0.0), 0.0
             if not isinstance(value, dict) or (add5 <= 0 and add7 <= 0):
                 continue
-            new = dict(value)
-            for key, add in (("five_hour", add5), ("seven_day", add7)):
-                w = value.get(key)
-                if add > 0 and isinstance(w, dict) and isinstance(w.get("pct"), (int, float)):
-                    pct = float(w["pct"])
-                    if pct < 100.0:
-                        # Short of 100: a projection is not a real limit, so
-                        # the trigger stays a departure, never "at-limit".
-                        new[key] = dict(w, pct=min(pct + add, 99.99))
-            projected[n] = new
+            projected[n] = raised(value, add5, add7)
+        # The active account on its own lines only: a spread round evens the
+        # accounts out, so a manual hold keeps it (see _hold_blocks).
+        active_value = usage.get(current)
+        self._line_value = (
+            raised(active_value, burn5, margins.get("seven_day", 0.0))
+            if isinstance(active_value, dict)
+            else active_value
+        )
+        self._line_margins = {
+            oauth.FIVE_HOUR_LABEL: max(burn5, spread5),
+            "7d": margins.get("seven_day", 0.0),
+        }
         if learn:
             self._save_burn_state(now)
         return projected
@@ -2213,7 +2243,9 @@ class AutoSwitchEngine:
         self._burn_urgent_at = [t for t in self._burn_urgent_at if now - t < 3600.0]
         if len(self._burn_urgent_at) >= poll_policy.BURN_URGENT_MAX_PER_HOUR:
             return
-        if self._manual_hold_until(num):
+        # Under a manual hold the reading only matters when the hold yields
+        # to the line (manualHoldRespectsLine).
+        if not self.settings.manual_hold_respects_line and self._manual_hold_until(num):
             return
         self._burn_urgent_at.append(now)
         ident = self.switcher.account_identity(num)
@@ -2692,7 +2724,7 @@ class AutoSwitchEngine:
 
         # A departure the burn rate says reaches 100% before a newer reading
         # can arrive skips the cooldown (the wall costs more than the cache
-        # rebuild). A manual hold still stands: the user chose this account.
+        # rebuild).
         burn_escape = trigger == "proactive" and self._burn_escape
         if (
             trigger in _COOLDOWN_TRIGGERS
@@ -2701,7 +2733,13 @@ class AutoSwitchEngine:
         ):
             self._emit(NoSwitchEvent(reason="cooldown"))
             return TickOutcome.NO_ACTION
-        if trigger in _COOLDOWN_TRIGGERS and self._manual_hold_until(current):
+        if trigger == "proactive":
+            self._note_line_crossed(
+                current, active_binding, real_usage.get(current),
+                policy if active_policy is not None else None,
+                thresholds, settings,
+            )
+        if self._hold_blocks(trigger, settings) and self._manual_hold_until(current):
             self._emit_manual_hold(current)
             return TickOutcome.NO_ACTION
 
@@ -2974,6 +3012,15 @@ class AutoSwitchEngine:
                 )
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
+            if trigger == "proactive":
+                # _perform asks again whether a manual hold yields.
+                self._note_line_crossed(
+                    current,
+                    self._binding(usage.get(current), settings, thresholds[current]),
+                    real_usage.get(current),
+                    policy if active_policy is not None else None,
+                    thresholds, settings,
+                )
             if trigger == "proactive" and active_headroom is not None:
                 # The fresh numbers can raise the line (a spread round moves on
                 # when the account holding it turns out to be spent), and then
@@ -4243,7 +4290,11 @@ class AutoSwitchEngine:
                     )
                 )
                 return TickOutcome.NO_ACTION
-            if trigger in _COOLDOWN_TRIGGERS and held and self._manual_hold_until(held):
+            if (
+                self._hold_blocks(trigger, self.settings)
+                and held
+                and self._manual_hold_until(held)
+            ):
                 self._emit_manual_hold(held)
                 return TickOutcome.NO_ACTION
 
@@ -4329,23 +4380,91 @@ class AutoSwitchEngine:
     def _manual_hold_until(self, current) -> float | None:
         """When the newest switch was the user's own onto ``current``, the
         end of its hold (``manual_hold_seconds``) while that is still ahead;
-        else None. A later automatic switch is newer, so it ends the hold."""
+        else None. A later automatic switch is newer, so it ends the hold,
+        and so does ``cswap auto --release-hold``."""
         hold = self.settings.manual_hold_seconds
         if not hold or hold <= 0:
             return None
         history = read_history(self.switcher.backup_dir, limit=HOLD_HISTORY_LINES)
         if not history:
             return None
-        return manual_hold_end(history, current, hold, self.clock())
+        return manual_hold_end(
+            history, current, hold, self.clock(),
+            released_at=self._read_state().get("holdReleasedAt"),
+        )
+
+    def _hold_blocks(self, trigger: str, settings: AutoSwitchSettings) -> bool:
+        """Whether a manual hold keeps ``trigger`` from moving. The voluntary
+        moves wait (consume-first, reserve-return, schedule, a spread round);
+        a departure over the account's own line (max, weekly or burn-rate)
+        goes unless ``manualHoldRespectsLine`` is off. Escapes never wait."""
+        if trigger not in _COOLDOWN_TRIGGERS:
+            return False
+        return not (
+            trigger == "proactive"
+            and self._line_crossed
+            and settings.manual_hold_respects_line
+        )
+
+    def _note_line_crossed(
+        self,
+        current: str,
+        binding: BindingWindow | None,
+        real_value: dict | str | None,
+        policy: PolicyTable | None,
+        thresholds: ThresholdMap,
+        settings: AutoSwitchSettings,
+    ) -> None:
+        """Set ``_line_crossed`` (the active account is over its own line,
+        spread rounds aside) and ``_line_crossed_note`` (the real reading
+        against the line in effect, for a hold that keeps it anyway).
+        ``binding`` is the active account's binding window on the projected
+        usage; ``policy`` only for an account with its own limits."""
+        if self._burn_escape:
+            crossed = True
+        elif policy is not None:
+            crossed = self._policy_statuses(
+                policy, [current], {current: self._line_value}, thresholds
+            )[current].blocked
+        else:
+            own = self._binding(self._line_value, settings, thresholds[current])
+            crossed = own is not None and own.over
+        self._line_crossed = crossed
+        self._line_crossed_note = None
+        if binding is None or not binding.over:
+            return
+        real = next(
+            (
+                pct
+                for label, pct, _ in oauth.relevant_windows(
+                    real_value if isinstance(real_value, dict) else None,
+                    self._models,
+                )
+                if label == binding.label
+            ),
+            None,
+        )
+        if real is None:
+            return
+        line = binding.line - self._line_margins.get(binding.label, 0.0)
+        self._line_crossed_note = {
+            "window": binding.label,
+            "pct": round(real, 2),
+            "line": round(line, 2),
+        }
 
     def _emit_manual_hold(self, current) -> None:
         end = self._manual_hold_until(current)
         stamp = time.strftime("%H:%M", time.localtime(end)) if end else "?"
-        self._emit(
-            NoSwitchEvent(
-                reason="manual-hold",
-                detail=f"switched by hand; staying on #{current} until {stamp}",
+        detail = f"switched by hand; staying on #{current} until {stamp}"
+        note = self._line_crossed_note
+        if note is not None:
+            detail += (
+                f"; line crossed: {note['window']} {pct_label(note['pct'])}%"
+                f" ≥ {pct_label(note['line'])}%"
             )
+        self._emit(
+            NoSwitchEvent(reason="manual-hold", detail=detail, line_crossed=note)
         )
 
     def _check_model_names(
@@ -4454,6 +4573,7 @@ class AutoSwitchEngine:
         elif isinstance(event, NoSwitchEvent):
             rec["reason"] = event.reason
             rec["detail"] = redact_emails(event.detail)
+            rec["lineCrossed"] = event.line_crossed
         elif isinstance(event, PolicyLimitEvent):
             rec["trigger"] = "policy-limit"
         elif isinstance(event, (PolicyExhaustedEvent, AllExhaustedEvent)):
@@ -4496,6 +4616,9 @@ class AutoSwitchEngine:
             "reason": rec.get("reason"),
             "detail": rec.get("detail", ""),
             "active": rec.get("active"),
+            # A manual hold kept the active account over its line this tick:
+            # {window, pct, line}; else null.
+            "lineCrossed": rec.get("lineCrossed"),
             "paused": self._paused_until is not None,
             # The active account's effective line and why (numbers only).
             "effectiveLine": dict(self._line_info) or None,

@@ -79,13 +79,18 @@ def _num(value) -> str | None:
 HOLD_CLOCK_SKEW = 300.0  # seconds a history time stamp may be ahead of now
 
 
-def manual_hold_end(history: list[dict], active, hold_seconds, now: float) -> float | None:
+def manual_hold_end(
+    history: list[dict], active, hold_seconds, now: float, released_at=None
+) -> float | None:
     """When the newest switch in ``history`` (newest first) is the user's own
     onto ``active``, the end of its hold while that is still ahead; else
     None. Switches made with ``hold=False`` (a tool borrowing an account and
     switching back) are passed over: they neither start nor end a hold.
     A time stamp well ahead of ``now`` (written by a clock that was wrong)
-    starts no hold: trusted, it would hold for as long as the clock was off."""
+    starts no hold: trusted, it would hold for as long as the clock was off.
+    ``released_at`` (``cswap auto --release-hold``, autoswitch_state.json
+    ``holdReleasedAt``) ends a hold started before it; the next manual
+    switch starts a new one."""
     if not hold_seconds or hold_seconds <= 0 or active is None:
         return None
     entry = next((e for e in history if e.get("hold") is not False), None)
@@ -100,6 +105,12 @@ def manual_hold_end(history: list[dict], active, hold_seconds, now: float) -> fl
     ):
         return None
     if at > now + HOLD_CLOCK_SKEW:
+        return None
+    if (
+        isinstance(released_at, (int, float))
+        and not isinstance(released_at, bool)
+        and released_at >= at
+    ):
         return None
     end = at + hold_seconds
     return end if end > now else None
