@@ -23,7 +23,7 @@ from unittest.mock import patch
 import pytest
 
 from claude_swap import cli
-from claude_swap.autoswitch_files import read_status, write_status
+from claude_swap.autoswitch_files import append_history, read_status, write_status
 from claude_swap.models import Platform
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import UsageEntry
@@ -398,3 +398,132 @@ class TestServiceViewMismatch:
         write_status(s.backup_dir, doc)
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(data_dir))
         assert "serviceViewMismatch" not in cli._policy_view(s)[1]
+
+
+def _age(path: Path, seconds: float) -> None:
+    """Back-date a record: last written ``seconds`` ago."""
+    t = time.time() - seconds
+    os.utime(path, (t, t))
+
+
+class TestUnusedRecord:
+    """The other record (D/.claude.json, #7) was last written a day ago and
+    an account was switched an hour ago: no process uses it."""
+
+    @pytest.fixture
+    def stale_home(self, split_home):
+        home, data_dir = split_home
+        s = _no_usage(_switcher(home))
+        _age(data_dir / ".claude.json", 86400)
+        append_history(s.backup_dir, from_number=7, to_number=5,
+                       trigger="manual", at=time.time() - 3600)
+        return s, home, data_dir
+
+    def test_split_without_history_is_in_use(self, split_home):
+        home, data_dir = split_home
+        _age(data_dir / ".claude.json", 86400)
+        split = _switcher(home)._config_split()
+        assert split["stale"] is False
+        assert all(r["inUse"] for r in split["records"])
+
+    def test_record_not_written_since_the_last_switch_is_stale(self, stale_home):
+        s, _home, _data_dir = stale_home
+        split = s._config_split()
+        assert split["stale"] is True
+        assert {r["number"]: r["inUse"] for r in split["records"]} == {
+            5: True, 7: False,
+        }
+
+    def test_last_switch_from_the_engine_state(self, split_home):
+        home, data_dir = split_home
+        s = _switcher(home)
+        _age(data_dir / ".claude.json", 86400)
+        (s.backup_dir / "autoswitch_state.json").write_text(
+            json.dumps({"lastSwitchAt": time.time() - 3600})
+        )
+        assert s._config_split()["stale"] is True
+
+    def test_record_written_since_the_last_switch_is_in_use(self, stale_home):
+        s, _home, data_dir = stale_home
+        _age(data_dir / ".claude.json", 600)
+        split = s._config_split()
+        assert split["stale"] is False
+        assert all(r["inUse"] for r in split["records"])
+
+    def test_record_a_running_service_reads_is_in_use(self, stale_home):
+        s, _home, data_dir = stale_home
+        doc = {
+            "lastTickAt": time.time(),
+            "settings": {"intervalSeconds": 60},
+            "liveStore": {"config": os.path.realpath(data_dir / ".claude.json")},
+        }
+        write_status(s.backup_dir, doc)
+        assert s._config_split()["stale"] is False
+        doc["lastTickAt"] = time.time() - 3600  # no service runs any more
+        write_status(s.backup_dir, doc)
+        assert s._config_split()["stale"] is True
+
+    def test_status_names_it_once_without_the_warning(self, stale_home, capsys):
+        s, _home, _data_dir = stale_home
+        assert s._build_status_payload()["configSplit"]["stale"] is True
+        s.status()
+        out = capsys.readouterr().out
+        assert "Account records disagree" not in out
+        assert out.count("stale unused record") == 1
+        assert ".claude-home/.claude.json (CLAUDE_CONFIG_DIR=" in out
+        assert "says Account-7" in out
+        assert "rename it to silence this" in out
+
+    def test_list_names_it_and_compares_the_live_credential(
+        self, stale_home, capsys,
+    ):
+        s, _home, _data_dir = stale_home
+        s._write_account_credentials("5", "user5@example.com", _creds("rt-five"))
+        s._write_account_credentials("7", "user7@example.com", _creds("rt-fake"))
+        payload = s.list_accounts(json_output=True)
+        assert payload["configSplit"]["stale"] is True
+        # This process's record is the only one in use, so the live
+        # credential is #5's as far as anything here can tell.
+        (msg,) = payload["duplicateAccountWarnings"]
+        assert "split" not in msg
+        s.list_accounts()
+        out = capsys.readouterr().out
+        assert "Account records disagree" not in out
+        assert "stale unused record" in out
+
+    def test_service_logs_it_once_and_never_flaps(self, stale_home, caplog):
+        s, home, _data_dir = stale_home
+        harness = EngineHarness(home)
+        for num, email in ((5, "user5@example.com"), (7, "user7@example.com")):
+            harness.seed(num, email)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({"5": _u(10), "7": _u(10)})
+            # Onto #7 (both records agree), then off it again.
+            _write(home / ".claude.json", _identity("user7@example.com", "uuid-7"))
+            harness.tick_with_usage({"5": _u(10), "7": _u(10)})
+            _write(home / ".claude.json", _identity("user5@example.com", "uuid-5"))
+            append_history(harness.switcher.backup_dir, from_number=7,
+                           to_number=5, trigger="manual")
+            harness.tick_with_usage({"5": _u(10), "7": _u(10)})
+        messages = [r.getMessage() for r in caplog.records]
+        assert not [m for m in messages if "Account records disagree" in m
+                    or "agree again" in m or "no longer in use" in m]
+        (line,) = [m for m in messages if "stale unused record" in m]
+        assert "says Account-7" in line
+        assert read_status(harness.switcher.backup_dir)["configSplit"][
+            "stale"] is True
+
+    def test_service_warns_when_the_record_is_written_again(
+        self, stale_home, caplog,
+    ):
+        s, home, data_dir = stale_home
+        harness = EngineHarness(home)
+        for num, email in ((5, "user5@example.com"), (7, "user7@example.com")):
+            harness.seed(num, email)
+        with caplog.at_level(logging.INFO, logger="claude-swap"):
+            harness.tick_with_usage({"5": _u(10), "7": _u(10)})
+            _age(data_dir / ".claude.json", 0)  # a Claude process on D again
+            harness.tick_with_usage({"5": _u(10), "7": _u(10)})
+        messages = [r.getMessage() for r in caplog.records]
+        assert [m for m in messages if "stale unused record" in m]
+        assert [m for m in messages if "Account records disagree" in m]

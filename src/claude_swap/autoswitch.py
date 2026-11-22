@@ -1150,6 +1150,9 @@ class AutoSwitchEngine:
         # Account records that disagree over the shared credential file
         # (switcher._config_split), checked once per real tick.
         self._config_split: dict | None = None
+        # Realpaths of unused disagreeing records already named in the log
+        # (once per process: a stale record is not news every switch).
+        self._stale_records_noted: set[str] = set()
         # Window capacity: identity key → at-risk flag last reported. Only
         # dry-run reads it (it writes no state, so without it every tick
         # would re-announce the same flip); real ticks read the state file.
@@ -4655,6 +4658,9 @@ class AutoSwitchEngine:
     def _check_config_split(self) -> None:
         """Refresh ``_config_split``; log when a split appears or clears.
 
+        A stale split (its other records unused since the last switch) is
+        no warning: each unused record is named once per process at INFO.
+
         Read-only and never raises: a failed check reads as no split."""
         try:
             split = self.switcher._config_split()
@@ -4662,15 +4668,30 @@ class AutoSwitchEngine:
             split = None
         if not isinstance(split, dict):
             split = None
-        if (split is None) != (self._config_split is None):
-            if split is not None:
+
+        def live(s: dict | None) -> bool:
+            # A stale split names only records no process uses: no warning.
+            return s is not None and not s.get("stale")
+
+        if live(split) != live(self._config_split):
+            if live(split):
                 _logger.warning(
                     "%s", self.switcher._config_split_message(split)
                 )
-            else:
+            elif split is None:
                 _logger.warning(
                     "account records agree again over the shared credential file"
                 )
+            else:
+                _logger.warning(
+                    "the account record that disagreed is no longer in use"
+                )
+        if split is not None and split.get("stale"):
+            for rec in split["records"]:
+                if rec.get("inUse", True) or rec["config"] in self._stale_records_noted:
+                    continue
+                self._stale_records_noted.add(rec["config"])
+                _logger.info("%s", self.switcher._stale_record_message(rec))
         self._config_split = split
 
     def _write_status(

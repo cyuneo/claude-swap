@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import math
 import os
 import re
 import shutil
@@ -99,6 +100,10 @@ from claude_swap.autoswitch_files import (
     append_history,
     run_on_switch_command,
 )
+
+# A record written up to this long before the last switch still counts as
+# written since it: the switch history is stamped after the switch itself.
+STALE_RECORD_SLACK_S = 60.0
 
 # Sentinel for ``_perform_switch``'s hook command: read it from settings.json.
 _HOOK_FROM_SETTINGS = object()
@@ -3411,7 +3416,13 @@ class ClaudeAccountSwitcher:
         (or none), else ``{"credentials", "records", "remedy"}`` with one
         record per view: its config path, its ``configDir`` (None for
         ``CLAUDE_CONFIG_DIR`` unset), ``self``, the slot ``number`` it names
-        (None when unmanaged) and its ``mtime``. Numbers only, never emails.
+        (None when unmanaged), its ``mtime`` and ``inUse`` (see below). Numbers
+        only, never emails.
+
+        ``stale`` is True when the records that disagree with this process's
+        are all unused: not written since the last switch and not read by a
+        running service. Such a record misleads no process, so callers show
+        an info line naming it instead of the warning.
 
         Read-only. A Keychain store is never compared: its credential is not
         a file this check could match.
@@ -3448,6 +3459,24 @@ class ClaudeAccountSwitcher:
 
         if all(same(first, r[4]) for r in records[1:]):
             return None
+        # A record no process uses cannot mislead one. A record is in use
+        # when it is this process's own, when it was written since the last
+        # switch (Claude Code rewrites its record often, cswap never writes
+        # another view's), or when a running service reads it. With no
+        # switch on record every view counts as in use.
+        last_switch = self._last_switch_time()
+        service_config = self._service_config_record()
+
+        def in_use(is_self: bool, config: Path, mtime: float) -> bool:
+            return (
+                is_self
+                or last_switch is None
+                or mtime >= last_switch - STALE_RECORD_SLACK_S
+                or os.path.realpath(config) == service_config
+            )
+
+        used = [r[4] for r in records if in_use(r[0], r[2], r[3])]
+        stale = all(same(used[0], ident) for ident in used[1:]) if used else True
         data = self._get_sequence_data() or {}
         remedy = (
             "Run every Claude and cswap process with the same "
@@ -3472,11 +3501,95 @@ class ClaudeAccountSwitcher:
                         else None
                     ),
                     "mtime": mtime,
+                    "inUse": in_use(is_self, config, mtime),
                 }
                 for is_self, env, config, mtime, identity in records
             ],
             "remedy": remedy,
+            "stale": stale,
         }
+
+    def _last_switch_time(self) -> float | None:
+        """When an account was last switched, by hand or by the service: the
+        newest of the switch history and the engine's ``lastSwitchAt``. None
+        with neither. Unlike ``transfer._last_switch_at`` the credential file
+        does not count: a token refresh is not a switch."""
+        from claude_swap.autoswitch import STATE_FILENAME
+        from claude_swap.autoswitch_files import read_history
+
+        times: list[float] = []
+        history = read_history(self.backup_dir, limit=1)
+        if history:
+            times.append(history[0].get("at"))
+        try:
+            state = json.loads(
+                (self.backup_dir / STATE_FILENAME).read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            state = None
+        if isinstance(state, dict):
+            times.append(state.get("lastSwitchAt"))
+        times = [
+            float(t) for t in times
+            if isinstance(t, (int, float)) and not isinstance(t, bool)
+            and math.isfinite(t)
+        ]
+        return max(times) if times else None
+
+    def _service_config_record(self) -> str | None:
+        """The account record a running service reads (``liveStore.config``
+        in its status file, a realpath), else None. A status file not
+        refreshed for three intervals (at least 180 s) is no running
+        service, the rule ``cswap policy list`` uses."""
+        from claude_swap.autoswitch_files import read_status
+
+        status = read_status(self.backup_dir)
+        if not status:
+            return None
+        interval = (status.get("settings") or {}).get("intervalSeconds")
+        if not isinstance(interval, (int, float)):
+            interval = 60.0
+        last_tick = status.get("lastTickAt")
+        if (
+            not isinstance(last_tick, (int, float))
+            or time.time() - last_tick > max(3 * interval, 180.0)
+        ):
+            return None
+        live = status.get("liveStore")
+        config = live.get("config") if isinstance(live, dict) else None
+        return config if isinstance(config, str) else None
+
+    @classmethod
+    def _stale_record_lines(cls, split: dict | None) -> list[str]:
+        """Info lines for the unused records of a stale split, else []."""
+        if not split or not split.get("stale"):
+            return []
+        return [
+            cls._stale_record_message(rec)
+            for rec in split["records"] if not rec.get("inUse", True)
+        ]
+
+    @staticmethod
+    def _stale_record_message(rec: dict) -> str:
+        """One info line for a record of a stale ``_config_split`` that no
+        process uses (``inUse`` false)."""
+        env = rec["configDir"]
+        view = (
+            "CLAUDE_CONFIG_DIR unset" if env is None
+            else f"CLAUDE_CONFIG_DIR={abbreviate_path(env)}"
+        )
+        who = (
+            f"Account-{rec['number']}" if rec["number"] is not None
+            else "an unmanaged account"
+        )
+        modified = datetime.fromtimestamp(rec["mtime"]).strftime(
+            "%Y-%m-%d %H:%M"
+        )
+        return (
+            f"stale unused record {abbreviate_path(rec['config'])} ({view}) "
+            f"says {who}, modified {modified}, not written since the last "
+            "switch and read by no running service; rename it to silence this."
+        )
 
     @staticmethod
     def _config_split_message(split: dict) -> str:
@@ -6034,7 +6147,9 @@ class ClaudeAccountSwitcher:
         # Additive fields (absent when clean) — never printed warnings; the
         # JSON contract keeps stdout a single machine-readable object.
         split = self._config_split()
-        dup_warnings = self._duplicate_account_warnings(accounts_info, split)
+        dup_warnings = self._duplicate_account_warnings(
+            accounts_info, split if split and not split["stale"] else None
+        )
         if dup_warnings:
             payload["duplicateAccountWarnings"] = dup_warnings
         lockstep_warnings = self._lockstep_usage_warnings(accounts_info, entries)
@@ -6106,6 +6221,9 @@ class ClaudeAccountSwitcher:
         # add), and with no GC a one-time event would nag forever. They stay
         # in the JSON payload and logs for diagnostics.
         split = self._config_split()
+        stale_records = self._stale_record_lines(split)
+        if stale_records:
+            split = None
         dup_warnings = self._duplicate_account_warnings(accounts_info, split)
         lockstep_warnings = self._lockstep_usage_warnings(accounts_info, entries)
         mismatch_warnings = [
@@ -6117,7 +6235,8 @@ class ClaudeAccountSwitcher:
             in accounts_info
             if entries[str(num)].setup_token_mismatch
         ]
-        if split or dup_warnings or lockstep_warnings or mismatch_warnings:
+        if (split or dup_warnings or lockstep_warnings or mismatch_warnings
+                or stale_records):
             print()
             # First: a duplicate warning may refer to it as "above".
             if split:
@@ -6128,6 +6247,8 @@ class ClaudeAccountSwitcher:
                 warning(msg)
             for msg in mismatch_warnings:
                 warning(msg)
+            for msg in stale_records:
+                print(muted(msg))
 
         # Running instances
         try:
@@ -6260,7 +6381,12 @@ class ClaudeAccountSwitcher:
             return self._build_status_payload()
         self._status_human()
         split = self._config_split()
-        if split:
+        stale_records = self._stale_record_lines(split)
+        if stale_records:
+            print()
+            for msg in stale_records:
+                print(muted(msg))
+        elif split:
             print()
             warning(self._config_split_message(split))
         return None
