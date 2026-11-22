@@ -1020,8 +1020,19 @@ class UsageStore:
             # right up to the earliest future reset (data-driven, no fixed
             # clock). Rows with no reset info fall back to a bounded ceiling. A
             # non-429 failure (timeout/network) is no evidence last_good still
-            # holds, so it always uses the general ceiling.
-            if row.get("lastError") == "http-429":
+            # holds, so it always uses the general ceiling. The 429 arm holds
+            # while any 429 has arrived since the reading, not only while the
+            # latest error is one: a 429 followed by a timeout must not flip the
+            # reading to unknown and back on the next 429.
+            last_429 = _num_or_none(row.get("last429At"))
+            read_at = (now - age_s) if age_s is not None else None
+            throttled = row.get("lastError") == "http-429" or (
+                consecutive_failures > 0
+                and last_429 is not None
+                and read_at is not None
+                and last_429 >= read_at
+            )
+            if throttled:
                 within_ceiling = _rate_limited_trust_ok(
                     last_good if isinstance(last_good, dict) else None,
                     age_s,

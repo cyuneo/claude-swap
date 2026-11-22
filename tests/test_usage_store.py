@@ -196,6 +196,34 @@ class TestExtendedTrust:
         assert entry.trust_extended
         assert entry.decision_value() == usage  # ...but before the reset
 
+    def test_429_then_timeout_keeps_429_ceiling(self, store, clock):
+        # Slot #8 flapping: a 429 since the reading, then a timeout as the
+        # latest error, must not drop the reading to unknown and bring it back
+        # on the next 429. Any 429 since the reading keeps the 429 ceiling.
+        reset_ahead = (TRUST_MAX_AGE_S + RATE_LIMIT_TRUST_MAX_AGE_S) / 2
+        usage = self._usage_resetting_at(clock, reset_ahead)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(TRUST_MAX_AGE_S + 1)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        entry = store.entries(IDENT)["1"]
+        assert entry.last_error == "timeout"
+        assert entry.decision_value() == usage
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() == usage
+
+    def test_429_before_the_reading_does_not_extend_a_timeout(self, store, clock):
+        # A 429 older than the reading is no evidence about it.
+        store.record({"1": FetchRecord(error="http-429")}, IDENT)
+        clock.advance(1)
+        reset_ahead = (TRUST_MAX_AGE_S + RATE_LIMIT_TRUST_MAX_AGE_S) / 2
+        usage = self._usage_resetting_at(clock, reset_ahead)
+        store.record({"1": FetchRecord(usage=usage)}, IDENT)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        clock.advance(TRUST_MAX_AGE_S + 1)
+        store.record({"1": FetchRecord(error="timeout")}, IDENT)
+        assert store.entries(IDENT)["1"].decision_value() is None
+
     def test_429_staleness_expires_at_window_reset(self, store, clock):
         # Once the window has reset, usage is zeroed and last_good is obsolete —
         # it reads as unknown so the unknown-path machinery takes over. This is
