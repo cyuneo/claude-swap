@@ -293,6 +293,36 @@ def scan_sessions(claude_dir: Path | None = None) -> tuple[list[ClaudeSession], 
     return sessions, unreadable
 
 
+def process_config_dir(pid: int) -> tuple[bool, str | None]:
+    """``(known, CLAUDE_CONFIG_DIR)`` of a running process: the value, None
+    when unset; ``known`` False when its environment cannot be read (not
+    Linux or WSL, another user's process, gone). Only that one variable is
+    looked at; nothing else of the environment is kept."""
+    try:
+        raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
+    except (OSError, ValueError, OverflowError):
+        return False, None
+    for item in raw.split(b"\0"):
+        if item.startswith(b"CLAUDE_CONFIG_DIR="):
+            return True, item[len(b"CLAUDE_CONFIG_DIR="):].decode(
+                errors="replace"
+            ) or None
+    return True, None
+
+
+def session_config_dirs(claude_dir: Path | None = None) -> list[str | None] | None:
+    """``CLAUDE_CONFIG_DIR`` of every live Claude session in ``claude_dir``
+    (None for unset), or None when one of them cannot be told (see
+    ``process_config_dir``). A scan: a record that does not read is skipped."""
+    out: list[str | None] = []
+    for session in list_sessions(claude_dir):
+        known, env = process_config_dir(session.pid)
+        if not known:
+            return None
+        out.append(env)
+    return out
+
+
 def list_sessions(claude_dir: Path | None = None) -> list[ClaudeSession]:
     """Live sessions. A record that cannot be read is SKIPPED.
 

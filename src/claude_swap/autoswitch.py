@@ -403,7 +403,8 @@ class PollEvent(AutoSwitchEvent):
     headroom: dict[str, float | None]  # account number → headroom pct (None=unknown)
     threshold: float
     # account number → last fetch-error cause ("http-429", "timeout", ...) for
-    # accounts whose usage is unknown this tick. Additive field.
+    # accounts whose usage is unknown this tick, else why the last reading
+    # does not count ("last reading 7m old", "window reset"). Additive field.
     fetch_errors: dict[str, str] = field(default_factory=dict)
     # account number → ordered window label → utilization pct ("5h", "7d",
     # then scoped model display names). Additive field: the binding pct alone
@@ -562,6 +563,20 @@ class NoSwitchEvent(AutoSwitchEvent):
 
     def human(self) -> str:
         return f"no switch: {self.reason}" + (f" ({self.detail})" if self.detail else "")
+
+
+def _unknown_cause(entry: object) -> str | None:
+    """Why an account with no fetch error has no usage this tick: its last
+    reading is past the trusted age, or a window in it has reset since. None
+    when it has never been read."""
+    if getattr(entry, "last_good", None) is None:
+        return None
+    if getattr(entry, "window_rolled", False):
+        return "window reset"
+    age = getattr(entry, "age_s", None)
+    if isinstance(age, (int, float)):
+        return f"last reading {age / 60:.0f}m old"
+    return None
 
 
 @dataclass(frozen=True)
@@ -1185,6 +1200,9 @@ class AutoSwitchEngine:
         # this tick's departure crossed such a line (a manual hold yields).
         self._line_value: dict | str | None = None
         self._line_margins: dict[str, float] = {}
+        # A burn escape on the active account's own rate, not one carried
+        # over a switch (only that one counts as crossing the line).
+        self._own_burn_escape = False
         self._line_crossed = False
         self._line_crossed_note: dict | None = None
         # Whether this tick's collection already refetched every candidate.
@@ -1961,6 +1979,7 @@ class AutoSwitchEngine:
         # This tick's collection time: no extra clock read per tick.
         now = self._collected_at if now is None else now
         self._burn_escape = False
+        self._own_burn_escape = False
         self._burn_last_chance = False
         self._line_crossed = False
         self._line_crossed_note = None
@@ -2002,6 +2021,10 @@ class AutoSwitchEngine:
         fetched_at = getattr(entry, "fetched_at", None)
         rates: dict[str, float | None] = {}
         margins: dict[str, float] = {}
+        # The margins on the account's own rate only: what a manual hold
+        # yields to. A rate carried from the account just left says nothing
+        # yet about the one the user picked.
+        own_margins: dict[str, float] = {}
         five_line, seven_line = self._window_limits(current, policy, thresholds, settings)
         limits = {"five_hour": five_line, "seven_day": seven_line}
         # How long until a newer reading: the planned poll interval, or the
@@ -2067,8 +2090,13 @@ class AutoSwitchEngine:
             latched = bl.latch(track, raw, now) if learn else max(raw, track.margin)
             line = bl.burn_line(limits[key], latched)
             margins[key] = limits[key] - line
+            if own_rate is not None:
+                own_margins[key] = margins[key]
             if reading[0] < 100.0 and reading[0] + raw >= 100.0:
                 self._burn_escape = True
+                self._own_burn_escape = (
+                    self._own_burn_escape or own_rate is not None
+                )
             if learn and key == "five_hour":
                 self._maybe_poll_urgently(current, entry, reading[0], line, rate, now)
 
@@ -2238,18 +2266,23 @@ class AutoSwitchEngine:
             if not isinstance(value, dict) or (add5 <= 0 and add7 <= 0):
                 continue
             projected[n] = raised(value, add5, add7)
-        # The active account on its own lines only: a spread round evens the
-        # accounts out, so a manual hold keeps it (see _hold_blocks).
+        # The active account on its own lines only, on its own rate: a
+        # spread round evens the accounts out and a carried rate is the last
+        # account's, so a manual hold keeps it (see _hold_blocks).
         active_value = usage.get(current)
+        self._line_margins = {
+            oauth.FIVE_HOUR_LABEL: own_margins.get("five_hour", 0.0),
+            "7d": own_margins.get("seven_day", 0.0),
+        }
         self._line_value = (
-            raised(active_value, burn5, margins.get("seven_day", 0.0))
+            raised(
+                active_value,
+                self._line_margins[oauth.FIVE_HOUR_LABEL],
+                self._line_margins["7d"],
+            )
             if isinstance(active_value, dict)
             else active_value
         )
-        self._line_margins = {
-            oauth.FIVE_HOUR_LABEL: max(burn5, spread5),
-            "7d": margins.get("seven_day", 0.0),
-        }
         if learn:
             self._save_burn_state(now)
         return projected
@@ -2563,9 +2596,10 @@ class AutoSwitchEngine:
                 label=self._account_label(current),
                 line_info=dict(self._line_info),
                 fetch_errors={
-                    num: entry.last_error
+                    num: cause
                     for num, entry in entries.items()
-                    if usage.get(num) is None and entry.last_error
+                    if usage.get(num) is None
+                    and (cause := entry.last_error or _unknown_cause(entry))
                 },
                 windows={
                     num: pcts
@@ -2790,7 +2824,7 @@ class AutoSwitchEngine:
             return TickOutcome.NO_ACTION
         if trigger == "proactive":
             self._note_line_crossed(
-                current, active_binding, real_usage.get(current),
+                current, real_usage.get(current),
                 policy if active_policy is not None else None,
                 thresholds, settings,
             )
@@ -3072,7 +3106,6 @@ class AutoSwitchEngine:
                 # _perform asks again whether a manual hold yields.
                 self._note_line_crossed(
                     current,
-                    self._binding(usage.get(current), settings, thresholds[current]),
                     real_usage.get(current),
                     policy if active_policy is not None else None,
                     thresholds, settings,
@@ -4470,46 +4503,58 @@ class AutoSwitchEngine:
     def _note_line_crossed(
         self,
         current: str,
-        binding: BindingWindow | None,
         real_value: dict | str | None,
         policy: PolicyTable | None,
         thresholds: ThresholdMap,
         settings: AutoSwitchSettings,
     ) -> None:
-        """Set ``_line_crossed`` (the active account is over its own line,
-        spread rounds aside) and ``_line_crossed_note`` (the real reading
-        against the line in effect, for a hold that keeps it anyway).
-        ``binding`` is the active account's binding window on the projected
-        usage; ``policy`` only for an account with its own limits."""
-        if self._burn_escape:
-            crossed = True
-        elif policy is not None:
-            crossed = self._policy_statuses(
-                policy, [current], {current: self._line_value}, thresholds
-            )[current].blocked
-        else:
-            own = self._binding(self._line_value, settings, thresholds[current])
-            crossed = own is not None and own.over
-        self._line_crossed = crossed
+        """Set ``_line_crossed`` (the active account is over its own line on
+        its own rate: max, weekly or burn-rate, spread rounds and carried
+        rates aside) and ``_line_crossed_note`` (then, the real reading
+        against that line, for a hold that keeps it anyway). ``policy`` only
+        for an account with its own limits: its max5h/max7d are its lines."""
+        self._line_crossed = False
         self._line_crossed_note = None
-        if binding is None or not binding.over:
+        value = self._line_value
+        over: tuple[str, float] | None = None
+        if policy is not None:
+            crossed = self._policy_statuses(
+                policy, [current], {current: value}, thresholds
+            )[current].blocked
+            five, seven = self._window_limits(current, policy, thresholds, settings)
+            for key, label, limit in (
+                ("five_hour", oauth.FIVE_HOUR_LABEL, five), ("seven_day", "7d", seven)
+            ):
+                w = value.get(key) if isinstance(value, dict) else None
+                pct = w.get("pct") if isinstance(w, dict) else None
+                if isinstance(pct, (int, float)) and pct >= limit:
+                    over = (label, limit)
+                    break
+        else:
+            own = self._binding(value, settings, thresholds[current])
+            crossed = own is not None and own.over
+            if crossed:
+                over = (own.label, own.line)
+        self._line_crossed = crossed or self._own_burn_escape
+        if not self._line_crossed or over is None:
             return
+        label, limit = over
         real = next(
             (
                 pct
-                for label, pct, _ in oauth.relevant_windows(
+                for name, pct, _ in oauth.relevant_windows(
                     real_value if isinstance(real_value, dict) else None,
                     self._models,
                 )
-                if label == binding.label
+                if name == label
             ),
             None,
         )
         if real is None:
             return
-        line = binding.line - self._line_margins.get(binding.label, 0.0)
+        line = limit - self._line_margins.get(label, 0.0)
         self._line_crossed_note = {
-            "window": binding.label,
+            "window": label,
             "pct": round(real, 2),
             "line": round(line, 2),
         }

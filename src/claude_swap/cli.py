@@ -1717,9 +1717,11 @@ Defaults live in settings.json in the backup root; flags override them.
         if getattr(event, "reason", None) == "manual-hold":
             # A hold keeping a move back is said again every 5 minutes, not
             # every half hour; over the line its numbers move every tick, so
-            # the repeat is judged on whether the line is crossed instead.
-            crossed = event.line_crossed is not None
-            quiet = {"key": f"manual-hold:{crossed}", "every": 300.0}
+            # the repeat is judged on the hold (account, end) and the window
+            # crossed instead: a new hold prints at once.
+            hold = event.detail.split("; line crossed:")[0]
+            crossed = (event.line_crossed or {}).get("window")
+            quiet = {"key": f"manual-hold:{hold}:{crossed}", "every": 300.0}
         if not repeated.should_print(event.kind, line, **quiet):
             return
         if event.kind == "switch":
@@ -1897,14 +1899,18 @@ def _release_hold_command(args) -> None:
             if not isinstance(state, dict):
                 state = {}
             now = _time.time()
+            history = read_history(root, limit=20)
             end = manual_hold_end(
-                read_history(root, limit=20), active, hold, now,
+                history, active, hold, now,
                 released_at=state.get("holdReleasedAt"),
             )
             if end is None:
                 print(dimmed("No manual hold to release"))
                 return
-            state["holdReleasedAt"] = now
+            # Not before the hold's own stamp: one a little ahead of this
+            # clock still holds, and a release before it would not count.
+            started = next(e["at"] for e in history if e.get("hold") is not False)
+            state["holdReleasedAt"] = max(now, float(started))
             atomic_write_json(path, state)
         print(f"{accent('Manual hold released')} on #{active}")
     except ClaudeSwitchError as e:

@@ -92,6 +92,15 @@ def get_default_global_config_path() -> Path:
     )
 
 
+def global_config_for(config_dir: str | None) -> Path:
+    """The global config a process with ``CLAUDE_CONFIG_DIR=config_dir``
+    (None for unset) reads, under this process's home."""
+    if not config_dir:
+        return get_default_global_config_path()
+    base = Path(config_dir)
+    return _pick_global_config(base / ".config.json", base / ".claude.json")
+
+
 def get_credentials_path() -> Path:
     """Return the path to the Claude credentials file."""
     return get_claude_config_home() / ".credentials.json"

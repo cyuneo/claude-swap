@@ -3462,10 +3462,13 @@ class ClaudeAccountSwitcher:
         # A record no process uses cannot mislead one. A record is in use
         # when it is this process's own, when it was written since the last
         # switch (Claude Code rewrites its record often, cswap never writes
-        # another view's), or when a running service reads it. With no
-        # switch on record every view counts as in use.
+        # another view's), when a running service reads it, or when a live
+        # Claude session does (an idle one writes nothing). With no switch
+        # on record, or a session whose view cannot be told, every view
+        # counts as in use.
         last_switch = self._last_switch_time()
         service_config = self._service_config_record()
+        session_configs = self._session_config_records(own_creds.parent)
 
         def in_use(is_self: bool, config: Path, mtime: float) -> bool:
             return (
@@ -3473,6 +3476,8 @@ class ClaudeAccountSwitcher:
                 or last_switch is None
                 or mtime >= last_switch - STALE_RECORD_SLACK_S
                 or os.path.realpath(config) == service_config
+                or session_configs is None
+                or os.path.realpath(config) in session_configs
             )
 
         used = [r[4] for r in records if in_use(r[0], r[2], r[3])]
@@ -3535,6 +3540,22 @@ class ClaudeAccountSwitcher:
             and math.isfinite(t)
         ]
         return max(times) if times else None
+
+    @staticmethod
+    def _session_config_records(claude_dir: Path) -> set[str] | None:
+        """The account records (realpaths) the live Claude sessions of
+        ``claude_dir`` read, or None when one of them cannot be told.
+        Read-only, never raises."""
+        from claude_swap import process_detection
+        from claude_swap.paths import global_config_for
+
+        try:
+            dirs = process_detection.session_config_dirs(claude_dir)
+            if dirs is None:
+                return None
+            return {os.path.realpath(global_config_for(d)) for d in dirs}
+        except (OSError, ValueError):
+            return None
 
     def _service_config_record(self) -> str | None:
         """The account record a running service reads (``liveStore.config``

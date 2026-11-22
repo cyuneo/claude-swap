@@ -1670,6 +1670,23 @@ class TestAdaptiveScheduler:
         assert "http-429" in poll.human()
         assert poll.to_json()["fetchErrors"] == {"1": "http-429"}
 
+    def test_poll_event_says_why_a_reading_does_not_count(self, temp_home):
+        h = EngineHarness(temp_home)
+        for num in (1, 2, 3):
+            h.seed(num, f"u{num}@example.com")
+        h.make_live("u1@example.com", 1)
+        now = h.clock.now
+        h.tick_with_entries({
+            "1": UsageEntry(last_good=_usage(10), fetched_at=now, age_s=0.0),
+            "2": UsageEntry(last_good=_usage(67), fetched_at=now - 600, age_s=600.0),
+            "3": UsageEntry(last_good=_usage(5), fetched_at=now, age_s=0.0,
+                            window_rolled=True),
+        })
+        poll = next(e for e in h.events if isinstance(e, PollEvent))
+        assert poll.fetch_errors == {"2": "last reading 10m old", "3": "window reset"}
+        assert "#2: ? (last reading 10m old)" in poll.human()
+        assert "#3: ? (window reset)" in poll.human()
+
     def test_quarantined_candidate_never_consumes_the_poll_slot(
         self, temp_home, monkeypatch
     ):

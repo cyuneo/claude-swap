@@ -463,6 +463,61 @@ class TestUnusedRecord:
         write_status(s.backup_dir, doc)
         assert s._config_split()["stale"] is True
 
+    def _session(self, data_dir: Path, monkeypatch, env):
+        """A live, idle Claude session (this test's pid) with
+        ``CLAUDE_CONFIG_DIR=env``; ``env`` False: its environment unreadable."""
+        sessions = data_dir / "sessions"
+        sessions.mkdir(exist_ok=True)
+        (sessions / f"{os.getpid()}.json").write_text(json.dumps(
+            {"pid": os.getpid(), "sessionId": "s", "procStart": "x"}
+        ))
+        monkeypatch.setattr(
+            "claude_swap.process_detection.pid_matches_record", lambda *a: True
+        )
+        monkeypatch.setattr(
+            "claude_swap.process_detection.process_config_dir",
+            lambda pid: (env is not False, env or None),
+        )
+
+    def test_record_a_live_session_reads_is_in_use(
+        self, stale_home, monkeypatch,
+    ):
+        s, home, data_dir = stale_home
+        self._session(data_dir, monkeypatch, str(home / ".claude"))
+        split = s._config_split()
+        assert split["stale"] is False
+        assert all(r["inUse"] for r in split["records"])
+
+    def test_a_session_on_this_view_leaves_it_stale(self, stale_home, monkeypatch):
+        s, _home, data_dir = stale_home
+        self._session(data_dir, monkeypatch, None)
+        assert s._config_split()["stale"] is True
+
+    def test_a_session_whose_view_cannot_be_told_counts(
+        self, stale_home, monkeypatch,
+    ):
+        s, _home, data_dir = stale_home
+        self._session(data_dir, monkeypatch, False)
+        assert s._config_split()["stale"] is False
+
+    def test_a_process_environment_names_only_its_config_dir(self):
+        from claude_swap.process_detection import process_config_dir
+
+        import subprocess
+        import sys
+
+        if not Path(f"/proc/{os.getpid()}/environ").exists():
+            pytest.skip("no /proc on this host")
+        wait = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+        for env, want in (({"CLAUDE_CONFIG_DIR": "/example/d"}, "/example/d"),
+                          ({"OTHER": "x"}, None)):
+            proc = subprocess.Popen(wait, env=env, stdin=subprocess.PIPE)
+            try:
+                assert process_config_dir(proc.pid) == (True, want)
+            finally:
+                proc.communicate(b"")
+        assert process_config_dir(2**31 - 1) == (False, None)
+
     def test_status_names_it_once_without_the_warning(self, stale_home, capsys):
         s, _home, _data_dir = stale_home
         assert s._build_status_payload()["configSplit"]["stale"] is True
