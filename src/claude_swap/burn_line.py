@@ -17,12 +17,18 @@ things may lower it for one tick; neither may ever raise it:
   counts only readings since the account became active (idle time would dilute
   it); until it has its own, the rate of the account it replaced carries over.
 
-  A candidate carries the same margin, except when the active account would
-  reach 100% before a newer reading: then an account with clearly more real
-  room is a target. On the last tick that can still leave in time (judged on
-  the account's own rate, with the reading's age) the room to beat is what will
-  be left by the next tick, and the no-return bar lifts: the at-limit escape,
-  one tick before the wall.
+  A candidate carries the same margin, or the one it would get on its first
+  tick as the active account when that is larger (its reading gap after the
+  switch), so a target is not over its line one tick after landing on it.
+  Except when the active account would reach 100% before a newer reading:
+  then an account with clearly more real room is a target. On the last tick
+  that can still leave in time (judged on the account's own rate, with the
+  reading's age) the room to beat is what will be left by the next tick, and
+  the no-return bar lifts: the at-limit escape, one tick before the wall.
+
+  The margin grows at once but shrinks only after ``RELEASE_S`` of clearly
+  smaller ones: a poll brought forward shortens the gap for one reading, and
+  the line it raised would fall straight back.
 
 * **Spread rounds.** With ``autoswitch.spreadSteps`` (e.g. 50,70,80) every
   eligible account is filled round by round: the round is the first step some
@@ -67,8 +73,12 @@ RESET_DROP_PCT = 2.0
 # the account it replaced carries over for this long.
 CARRY_S = 900.0
 # Anti-jitter: a margin may grow at once (safety), but shrinks only when the
-# new one is at least this many points smaller.
+# new one is at least this many points smaller, and has been for RELEASE_S.
 RELAX_PCT = 3.0
+# A brought-forward poll shortens the reading gap for one reading only: the
+# line it would raise falls straight back with the next normal plan (69% →
+# 53% → 69% on one burn rate, a switch each way). One normal poll gap.
+RELEASE_S = 180.0
 # Keep at most this many samples per window.
 MAX_SAMPLES = 32
 # A reading this much older than the last sample is not a late arrival: the
@@ -91,6 +101,8 @@ class WindowTrack:
 
     samples: list[Sample] = field(default_factory=list)
     margin: float = 0.0  # latched margin (anti-jitter)
+    # (since, margin): a clearly smaller margin waiting out RELEASE_S
+    pending: tuple[float, float] | None = None
 
     def add(self, t: float, pct: float, reset: float | None) -> bool:
         """Add a reading; returns False when it is not newer than the last.
@@ -102,7 +114,7 @@ class WindowTrack:
             last = self.samples[-1]
             if t <= last.t - CLOCK_BACK_S:
                 self.samples.clear()
-                self.margin = 0.0
+                self.margin, self.pending = 0.0, None
             elif t <= last.t:
                 return False
         if self.samples:
@@ -113,7 +125,7 @@ class WindowTrack:
             )
             if moved or pct < last.pct - RESET_DROP_PCT:
                 self.samples.clear()
-                self.margin = 0.0
+                self.margin, self.pending = 0.0, None
         self.samples.append(Sample(t, pct, reset))
         cutoff = t - LOOKBACK_S
         while len(self.samples) > 1 and (
@@ -173,6 +185,7 @@ def state_to_json(state: BurnState) -> dict:
                 "account": num,
                 "window": key,
                 "margin": track.margin,
+                "pending": list(track.pending) if track.pending else None,
                 "samples": [[s.t, s.pct, s.reset] for s in track.samples],
             }
             for (num, key), track in state.tracks.items()
@@ -186,6 +199,9 @@ def state_from_json(doc: dict) -> BurnState:
     tracks = {}
     for row in doc["tracks"]:
         track = WindowTrack(margin=float(row["margin"]))
+        pending = row.get("pending")  # absent in files from older versions
+        if pending is not None:
+            track.pending = (float(pending[0]), float(pending[1]))
         for t, pct, reset in row["samples"]:
             track.samples.append(
                 Sample(float(t), float(pct), None if reset is None else float(reset))
@@ -214,7 +230,10 @@ def drop_future(state: BurnState, now: float) -> BurnState:
         if len(kept) == len(track.samples):
             tracks[key] = track
         elif kept:
-            tracks[key] = WindowTrack(kept, track.margin)
+            pending = track.pending
+            if pending is not None and pending[0] > limit:
+                pending = None
+            tracks[key] = WindowTrack(kept, track.margin, pending)
     return BurnState(
         tracks,
         state.active,
@@ -241,7 +260,7 @@ def merge_states(mine: BurnState, disk: BurnState | None, now: float) -> BurnSta
             merged = WindowTrack()
             for s in sorted({*own.samples, *other.samples}, key=lambda s: s.t):
                 merged.add(s.t, s.pct, s.reset)
-            merged.margin = own.margin
+            merged.margin, merged.pending = own.margin, own.pending
             tracks[key] = merged
     return BurnState(
         tracks,
@@ -270,10 +289,23 @@ def raw_margin(rate_per_min: float | None, lead_s: float) -> float:
     return math.ceil(rate_per_min * lead_s / 60.0 * SAFETY)
 
 
-def latch(track: WindowTrack, margin: float) -> float:
-    """Anti-jitter: grow at once, shrink only by at least ``RELAX_PCT``."""
-    if margin >= track.margin or margin <= track.margin - RELAX_PCT:
-        track.margin = margin
+def latch(track: WindowTrack, margin: float, now: float) -> float:
+    """Anti-jitter: grow at once, shrink only by at least ``RELAX_PCT`` and
+    only once every margin since ``RELEASE_S`` ago was that much smaller (to
+    the largest of them). A tick that is not clearly smaller starts over."""
+    if margin >= track.margin:
+        track.margin, track.pending = margin, None
+    elif margin > track.margin - RELAX_PCT:
+        track.pending = None
+    elif track.pending is None or now < track.pending[0]:
+        track.pending = (now, margin)
+    else:
+        since, smaller = track.pending
+        smaller = max(smaller, margin)
+        if now - since >= RELEASE_S:
+            track.margin, track.pending = smaller, None
+        else:
+            track.pending = (since, smaller)
     return track.margin
 
 

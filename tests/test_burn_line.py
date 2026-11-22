@@ -101,9 +101,21 @@ class TestTrack:
 
     def test_latch_grows_at_once_and_relaxes_only_clearly(self):
         t = bl.WindowTrack()
-        assert [bl.latch(t, m) for m in (20, 18, 21, 19, 17, 30, 26)] == [
-            20, 20, 21, 21, 17, 30, 26,
+        # one tick a minute: a clearly smaller margin waits out RELEASE_S
+        seq = (20, 18, 21, 19, 17, 17, 16, 17, 30, 26, 30, 26, 26, 26, 26)
+        assert [bl.latch(t, m, i * M) for i, m in enumerate(seq)] == [
+            20, 20, 21, 21, 21, 21, 21, 17, 30, 30, 30, 30, 30, 30, 26,
         ]
+
+    def test_latch_release_survives_a_restart(self):
+        t = bl.WindowTrack()
+        t.add(0.0, 40.0, None)
+        bl.latch(t, 30, 0.0)
+        bl.latch(t, 20, 60.0)
+        doc = bl.state_to_json(bl.BurnState({("1", "five_hour"): t}, "1", (0.0, {}), []))
+        back = bl.state_from_json(json.loads(json.dumps(doc))).tracks[("1", "five_hour")]
+        assert back.pending == (60.0, 20.0)
+        assert bl.latch(back, 20, 60.0 + bl.RELEASE_S) == 20
 
     def test_line_is_capped_and_floored(self):
         assert bl.burn_line(98, 0) == 98

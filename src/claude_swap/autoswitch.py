@@ -341,16 +341,26 @@ def pct_label(value: float) -> str:
 
 
 def _below_line_detail(
-    binding: BindingWindow | None, active_headroom: float, threshold: float
+    binding: BindingWindow | None,
+    active_headroom: float,
+    threshold: float,
+    readings: Mapping[str, float] | None = None,
 ) -> str:
     """The below-threshold hold, quoting the comparison the engine made: the
     binding window's own pct against its own line ("7d 93% < 97%"), so the
     detail cannot read as a contradiction once the lines differ. The
     account-wide form is only for an account with no readable window, which
-    a readable headroom rules out."""
+    a readable headroom rules out. ``readings``: the real window pcts; when
+    a burn-rate or spread margin raised the compared one, it is named as the
+    projection with the reading beside it ("5h projected 88% < 90% (reading
+    67%)"), or the 67% beside a 5h 67% in the poll line reads as a typo."""
     if binding is None:
         return f"{pct_label(100.0 - active_headroom)}% < {pct_label(threshold)}%"
-    return f"{binding.label} {pct_label(binding.pct)}% < {pct_label(binding.line)}%"
+    compared = f"{pct_label(binding.pct)}% < {pct_label(binding.line)}%"
+    reading = (readings or {}).get(binding.label)
+    if reading is not None and reading != binding.pct:
+        return f"{binding.label} projected {compared} (reading {pct_label(reading)}%)"
+    return f"{binding.label} {compared}"
 
 
 # ---------------------------------------------------------------------------
@@ -1975,6 +1985,12 @@ class AutoSwitchEngine:
                     },
                 )
             self._burn_active = current
+            # A margin latched in an earlier stint here is not this workload's:
+            # it would hold the line down past RELEASE_S on arrival.
+            for key in ("five_hour", "seven_day"):
+                track = self._burn_tracks.get((current, key))
+                if track is not None:
+                    track.margin, track.pending = 0.0, None
 
         def window(value: object, key: str) -> tuple[float, float | None] | None:
             w = value.get(key) if isinstance(value, dict) else None
@@ -1999,6 +2015,18 @@ class AutoSwitchEngine:
         backoff_until = getattr(entry, "backoff_until", None)
         if isinstance(backoff_until, (int, float)):
             gap = max(gap, backoff_until - now)
+
+        def landing_lead(num: str) -> float:
+            # The lead a candidate gets on its first tick as the active
+            # account: the switch re-plans its next poll at the active floor
+            # (_replan_new_active), a backoff still widens it, and it has no
+            # spaced readings of its own yet.
+            land_gap = poll_policy.MIN_INTERVAL_S
+            until = getattr(entries.get(num), "backoff_until", None)
+            if isinstance(until, (int, float)):
+                land_gap = max(land_gap, until - now)
+            return bl.lead_seconds(land_gap, settings.interval_seconds)
+
         five_track = self._burn_tracks.get((current, "five_hour"))
         if five_track is not None and len(five_track.samples) >= 2:
             a, b = five_track.samples[-2], five_track.samples[-1]
@@ -2036,7 +2064,7 @@ class AutoSwitchEngine:
                 margins[key] = 0.0
                 continue
             raw = bl.raw_margin(rate, lead)
-            latched = bl.latch(track, raw) if learn else max(raw, track.margin)
+            latched = bl.latch(track, raw, now) if learn else max(raw, track.margin)
             line = bl.burn_line(limits[key], latched)
             margins[key] = limits[key] - line
             if reading[0] < 100.0 and reading[0] + raw >= 100.0:
@@ -2178,6 +2206,24 @@ class AutoSwitchEngine:
             # prompt cache everywhere).
             add5 = max(spread_margin.get(n, 0.0), burn5)
             add7 = margins.get("seven_day", 0.0)
+            if n != current and settings.burn_rate_line:
+                # And by the line it would have one tick after the switch:
+                # a target picked under a 69% line must not sit over the 53%
+                # its own reading gap gives it next tick (a hop straight on).
+                lead_n = landing_lead(n)
+                for key, limit in zip(
+                    ("five_hour", "seven_day"),
+                    self._window_limits(n, policy, thresholds, settings),
+                ):
+                    if not margins.get(key):
+                        continue  # no reading, slow use, or the line is off
+                    own = limit - bl.burn_line(
+                        limit, bl.raw_margin(rates.get(key), lead_n)
+                    )
+                    if key == "five_hour":
+                        add5 = max(add5, own)
+                    else:
+                        add7 = max(add7, own)
             # Except when the active account is about to hit the wall: then an
             # account with clearly more real room is a target. Requiring the
             # gain keeps these moves monotone, so they cannot flap. At the last
@@ -2569,6 +2615,11 @@ class AutoSwitchEngine:
             active_binding = self._binding(
                 usage.get(current), settings, thresholds[current]
             )
+            real_value = real_usage.get(current)
+            active_readings = _window_pcts(
+                real_value if isinstance(real_value, dict) else None,
+                self._models,
+            )
             # An account with a personal limit (its own max5h/max7d in
             # account_limits.json) is judged on its own 5h/7d limits — each
             # window separately, as a hard cap — instead of the switch line.
@@ -2616,6 +2667,7 @@ class AutoSwitchEngine:
                                 active_binding,
                                 active_headroom,
                                 thresholds[current],
+                                active_readings,
                             ),
                         )
                     )
@@ -2783,7 +2835,8 @@ class AutoSwitchEngine:
                 NoSwitchEvent(
                     reason="below-threshold",
                     detail=_below_line_detail(
-                        active_binding, active_headroom, thresholds[current]
+                        active_binding, active_headroom, thresholds[current],
+                        active_readings,
                     ),
                 )
             )
@@ -3039,8 +3092,13 @@ class AutoSwitchEngine:
                         usage.get(current), settings, thresholds[current]
                     )
                     still_over = binding is None or binding.over
+                    fresh = real_usage.get(current)
                     below_detail = _below_line_detail(
-                        binding, active_headroom, thresholds[current]
+                        binding, active_headroom, thresholds[current],
+                        _window_pcts(
+                            fresh if isinstance(fresh, dict) else None,
+                            self._models,
+                        ),
                     )
                 if not still_over:
                     self._emit(

@@ -5858,7 +5858,12 @@ class ClaudeAccountSwitcher:
                 return
             next_poll = max(now, entry.fetched_at + poll_policy.MIN_INTERVAL_S)
             if entry.next_poll_at is not None and entry.next_poll_at <= next_poll:
-                return
+                if (entry.poll_interval_s or 0.0) <= poll_policy.MIN_INTERVAL_S:
+                    return
+                # Already due sooner: kept, but at the active cadence. The
+                # candidate's interval would read as the reading gap of the
+                # burn-rate line (autoswitch) and drop it on the first tick.
+                next_poll = entry.next_poll_at
             self._usage_store.set_poll_plan(
                 {number: (next_poll, poll_policy.MIN_INTERVAL_S)}, identities
             )
