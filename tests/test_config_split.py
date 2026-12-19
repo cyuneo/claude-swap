@@ -508,15 +508,26 @@ class TestUnusedRecord:
 
         if not Path(f"/proc/{os.getpid()}/environ").exists():
             pytest.skip("no /proc on this host")
-        wait = [sys.executable, "-c", "import sys; sys.stdin.read()"]
+        wait = [sys.executable, "-c",
+                "import sys; print(flush=True); sys.stdin.read()"]
         for env, want in (({"CLAUDE_CONFIG_DIR": "/example/d"}, "/example/d"),
                           ({"OTHER": "x"}, None)):
-            proc = subprocess.Popen(wait, env=env, stdin=subprocess.PIPE)
+            proc = subprocess.Popen(
+                wait, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            )
             try:
+                # Right after the start the environment still reads empty.
+                proc.stdout.readline()
                 assert process_config_dir(proc.pid) == (True, want)
             finally:
                 proc.communicate(b"")
         assert process_config_dir(2**31 - 1) == (False, None)
+
+    def test_an_empty_process_environment_is_not_known(self, monkeypatch):
+        from claude_swap.process_detection import process_config_dir
+
+        monkeypatch.setattr(Path, "read_bytes", lambda self: b"")
+        assert process_config_dir(os.getpid()) == (False, None)
 
     def test_status_names_it_once_without_the_warning(self, stale_home, capsys):
         s, _home, _data_dir = stale_home

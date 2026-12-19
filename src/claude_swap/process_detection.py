@@ -306,6 +306,8 @@ def process_config_dir(pid: int) -> tuple[bool, str | None]:
         raw = Path(f"/proc/{int(pid)}/environ").read_bytes()
     except (OSError, ValueError, OverflowError):
         return False, None
+    if not raw:  # still being started (the kernel fills it in late), or a zombie
+        return False, None
     for item in raw.split(b"\0"):
         if item.startswith(b"CLAUDE_CONFIG_DIR="):
             return True, item[len(b"CLAUDE_CONFIG_DIR="):].decode(
