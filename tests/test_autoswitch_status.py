@@ -49,7 +49,7 @@ from tests.test_autoswitch import EngineHarness
 STATUS_KEYS = {
     "schemaVersion", "pid", "startedAt", "lastTickAt", "nextTickAt",
     "outcome", "trigger", "reason", "detail", "active", "paused", "settings",
-    "effectiveLine", "liveStore", "lineCrossed",
+    "effectiveLine", "liveStore", "lineCrossed", "waitingIdle",
 }
 
 
@@ -427,6 +427,7 @@ class TestPolicyListAutoswitch:
             "windowCapacity", "capacityDefaultRatio", "atRisk",
             "burnRateLine", "spreadSteps", "effectiveLine",
             "burnRateLineStored", "spreadStepsStored",
+            "waitForIdle", "waitForIdleStored",
         }
         assert block["threshold"] == 98.0 and block["pausedUntil"] is None
         assert block["windowCapacity"] is True

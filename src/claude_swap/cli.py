@@ -800,11 +800,14 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
     # effective line (only a running engine knows its readings).
     burn_rate_line = settings.burn_rate_line
     spread_steps = settings.spread_steps
+    wait_for_idle = settings.wait_for_idle
     effective_line = None
     if service is not None and not service["stale"]:
         running_settings = service.get("settings") or {}
         if isinstance(running_settings.get("burnRateLine"), bool):
             burn_rate_line = running_settings["burnRateLine"]
+        if isinstance(running_settings.get("waitForIdle"), bool):
+            wait_for_idle = running_settings["waitForIdle"]
         if "spreadSteps" in running_settings:
             spread_steps = running_settings["spreadSteps"]
         if isinstance(service.get("effectiveLine"), dict):
@@ -1146,6 +1149,8 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         "burnRateLineStored": settings.burn_rate_line,
         "spreadStepsStored": settings.spread_steps,
         "spreadSteps": spread_steps,
+        "waitForIdle": wait_for_idle,
+        "waitForIdleStored": settings.wait_for_idle,
         "effectiveLine": effective_line,
         "capacityDefaultRatio": wcap.DEFAULT_RATIO,
         "atRisk": at_risk,
@@ -1658,6 +1663,16 @@ Defaults live in settings.json in the backup root; flags override them.
         ),
     )
     parser.add_argument(
+        "--wait-for-idle",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help=(
+            "Hold a switch back while a chat is in the middle of a turn, at "
+            "most until the account really reaches its max line (a switch "
+            "stops every open chat; default: on)"
+        ),
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Evaluate and report, but never switch or write state",
@@ -1722,6 +1737,10 @@ Defaults live in settings.json in the backup root; flags override them.
             hold = event.detail.split("; line crossed:")[0]
             crossed = (event.line_crossed or {}).get("window")
             quiet = {"key": f"manual-hold:{hold}:{crossed}", "every": 300.0}
+        elif getattr(event, "reason", None) == "waiting-idle":
+            # The number of busy chats changes all the time; the wait is the
+            # same one until the point where it ends changes.
+            quiet = {"key": f"waiting-idle:{event.detail.partition('; ')[2]}"}
         if not repeated.should_print(event.kind, line, **quiet):
             return
         if event.kind == "switch":
@@ -1789,6 +1808,8 @@ Defaults live in settings.json in the backup root; flags override them.
                 capacity += f", spread {settings.spread_steps}"
             if settings.burn_rate_line:
                 capacity += ", burn-rate line"
+            if settings.wait_for_idle:
+                capacity += ", waits for idle chats"
             print(
                 dimmed(
                     f"Auto-switch running: max line {pct_label(settings.threshold)}%"

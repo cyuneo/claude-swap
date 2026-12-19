@@ -29,6 +29,10 @@ logger = logging.getLogger(__name__)
 # ``ps`` start time on some platforms.
 PID_REUSE_SLACK_S = 120
 
+# ``status`` values that mean a turn is in progress. "idle", "waiting" (on
+# the user), a missing status and one this version does not know are not.
+BUSY_STATUSES = frozenset(("busy", "running", "working", "compacting"))
+
 _MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun",
            "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
 
@@ -331,6 +335,22 @@ def list_sessions(claude_dir: Path | None = None) -> list[ClaudeSession]:
     call :func:`scan_sessions` and treat a non-zero count as live.
     """
     return scan_sessions(claude_dir)[0]
+
+
+def busy_chats(claude_dir: Path | None = None) -> int:
+    """How many live chats are in the middle of a turn: the ones an account
+    switch would cut off. Only the sessions of ``claude_dir`` (default: the
+    config dir whose login cswap switches); a `cswap run` profile keeps its
+    own. Never raises: a registry that cannot be read counts as none busy."""
+    try:
+        return len({
+            s.session_id or s.pid
+            for s in list_sessions(claude_dir)
+            if isinstance(s.status, str) and s.status in BUSY_STATUSES
+        })
+    except Exception as exc:
+        logger.debug("Could not read the session registry: %r", exc)
+        return 0
 
 
 def list_ide_instances(claude_dir: Path | None = None) -> list[IdeInstance]:

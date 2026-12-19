@@ -85,6 +85,11 @@ class AutoSwitchSettings:
     # all accounts are filled to round by round, the last round being the max
     # line. None = off (the default).
     spread_steps: str | None = None
+    # Claude Code stops every open chat when the account under it changes, and
+    # a turn that is running is cut off. A switch that can wait is held back
+    # while a chat is busy, until the account really is at its max line
+    # (busy_chats in process_detection.py; AutoSwitchEngine._must_go).
+    wait_for_idle: bool = True
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3
     # Comma-separated model display name(s) (e.g. "Fable" or "Fable,Opus"),
@@ -210,6 +215,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "spreadSteps", "spread_steps", "steps",
             help="Spread mode (平摊): fill all accounts round by round to these pct steps, e.g. 50,70,80, then the max line (unset: off)",
+        ),
+        SettingSpec(
+            "autoswitch", "waitForIdle", "wait_for_idle", "bool",
+            help="Wait until no chat is mid-turn before switching, at most until the max line is reached (a switch stops every open chat)",
         ),
         SettingSpec(
             "autoswitch", "includeApiKeyAccounts", "include_api_key_accounts", "bool",
@@ -659,6 +668,7 @@ def merged_with_cli(settings: AutoSwitchSettings, args) -> AutoSwitchSettings:
         ("window_capacity", "window_capacity"),
         ("burn_rate_line", "burn_rate_line"),
         ("spread_steps", "spread_steps"),
+        ("wait_for_idle", "wait_for_idle"),
     ):
         value = getattr(args, attr, None)
         if value is not None:
