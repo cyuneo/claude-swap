@@ -2,8 +2,12 @@
 
 One versioned JSON file for user-tunable claude-swap preferences, written
 atomically with the backup dir's 0600/0700 modes. v1 carries the
-``autoswitch``, ``ui`` and ``updates`` sections; other sections can be added additively.
+``autoswitch``, ``claude``, ``ui`` and ``updates`` sections; other sections can be
+added additively.
 Unknown keys (future fields, other tools' experiments) survive a round trip.
+One key reaches outside the backup root: ``claude.disableAccountDialog`` is
+also carried into Claude Code's own settings file when the user sets it (see
+``apply_disable_account_dialog``).
 
 Reading is forgiving — a missing or corrupt file yields defaults with a logged
 warning, never a crash — so a bad hand edit degrades to default behavior.
@@ -16,6 +20,7 @@ import json
 import logging
 import math
 import os
+import stat
 import sys
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +30,7 @@ from claude_swap.fsutil import atomic_write_text, publish_target
 
 SETTINGS_SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.json"
+CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
 
 _logger = logging.getLogger("claude-swap")
 
@@ -128,8 +134,23 @@ class UpdateSettings:
     check: bool = False
 
 
+@dataclass(frozen=True)
+class ClaudeSettings:
+    """What cswap sets up in Claude Code itself (``claude`` section).
+
+    ``disable_account_dialog``: whether open Claude Code sessions carry on
+    after a switch without asking. `cswap config set` applies the choice to
+    Claude Code's own settings file as it stores it (see
+    ``apply_disable_account_dialog``); nothing else acts on the value. Off by
+    default, and an unset key leaves Claude Code's file alone.
+    """
+
+    disable_account_dialog: bool = False
+
+
 _SECTION_DEFAULT_SOURCES = {
     "autoswitch": AutoSwitchSettings,
+    "claude": ClaudeSettings,
     "ui": UiSettings,
     "updates": UpdateSettings,
 }
@@ -144,7 +165,7 @@ class SettingSpec:
     (`parse_setting_value`) read from here, so the two can't drift.
     """
 
-    section: str  # top-level JSON section ("autoswitch", "ui", "updates")
+    section: str  # top-level JSON section ("autoswitch", "claude", "ui", "updates")
     json_key: str  # camelCase key inside the section
     field: str  # snake_case AutoSwitchSettings field
     kind: str  # "float" | "int" | "bool" | "choice" | "string" | "pause" | "steps"
@@ -219,7 +240,7 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         ),
         SettingSpec(
             "autoswitch", "waitForIdle", "wait_for_idle", "bool",
-            help="Wait until no chat is mid-turn before switching, at most until the max line is reached (a switch stops every open chat)",
+            help="Wait until no chat is mid-turn before switching, at most until the max line is reached (a switch can stop open chats; see claude.disableAccountDialog)",
         ),
         SettingSpec(
             "autoswitch", "includeApiKeyAccounts", "include_api_key_accounts", "bool",
@@ -240,6 +261,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
         SettingSpec(
             "autoswitch", "pausedUntil", "paused_until", "pause",
             help="Pause auto-switching until this epoch second, or 'forever'",
+        ),
+        SettingSpec(
+            "claude", "disableAccountDialog", "disable_account_dialog", "bool",
+            help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
         ),
         SettingSpec(
             "ui", "theme", "theme", "choice", choices=("dark", "light", "auto"),
@@ -379,6 +404,124 @@ def load_settings(backup_root: Path) -> AutoSwitchSettings:
     except TypeError:
         settings = AutoSwitchSettings()
     return _clamped(settings)
+
+
+def load_claude_settings(backup_root: Path) -> ClaudeSettings:
+    """Load the claude section; missing/corrupt file or non-bool value → default."""
+    raw = _read_raw(settings_path(backup_root))
+    section = raw.get("claude")
+    default = ClaudeSettings()
+    if not isinstance(section, dict):
+        return default
+    value = section.get("disableAccountDialog", default.disable_account_dialog)
+    if not isinstance(value, bool):
+        _logger.warning(
+            "settings.json: claude.disableAccountDialog %r is not true or false; using %r",
+            value, default.disable_account_dialog,
+        )
+        return default
+    return ClaudeSettings(disable_account_dialog=value)
+
+
+def explicit_disable_account_dialog(backup_root: Path) -> bool | None:
+    """``claude.disableAccountDialog`` as the user set it; None when unset.
+
+    The `cswap auto` reminder needs the difference: someone who never chose
+    is told about the setting, someone who answered ``false`` is not. It is
+    also what `cswap config` puts back when it has to undo its own write.
+    """
+    section = _read_raw(settings_path(backup_root)).get("claude")
+    value = (
+        section.get("disableAccountDialog") if isinstance(section, dict) else None
+    )
+    return value if isinstance(value, bool) else None
+
+
+def apply_disable_account_dialog(claude_settings: Path, disable: bool) -> bool:
+    """Set or remove ``CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG`` in Claude Code's settings.
+
+    Claude Code ties an open session to the account that started it and
+    refuses its requests once the login changes under it. The variable turns
+    that check off. Any non-empty value counts; it is taken from the process
+    environment or from the ``env`` block of the user's ``settings.json`` (a
+    project's cannot set it), and only sessions started after it was set are
+    known to follow it. Claude Code's changelog names it from 2.1.339.
+
+    ``claude_settings`` is that user file (``paths.get_claude_settings_path``).
+    ``disable`` true stores the documented value ``"1"``; false removes the
+    entry whatever it holds, and an ``env`` block left empty with it. Every
+    other key is kept, text outside ASCII stays as typed, the file keeps its
+    mode, and a symlinked file is written through. Returns whether the file
+    changed. A file that cannot be read, parsed or written raises
+    ``ConfigError`` and stays as it was.
+
+    Called only for `cswap config set|unset claude.disableAccountDialog`. The
+    file is Claude Code's and nothing locks it, so cswap edits it when the
+    user asks and at no other time.
+    """
+    remedy = "fix it and run this again"
+    raw = _read_raw_for_write(claude_settings, remedy=remedy)
+    env = raw.get("env")
+    if env is not None and not isinstance(env, dict):
+        raise ConfigError(f'{claude_settings}: "env" is not a JSON object; {remedy}')
+    if disable:
+        if env is not None and env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV) == "1":
+            return False
+        raw["env"] = {**(env or {}), CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV: "1"}
+    else:
+        if not env or CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV not in env:
+            return False
+        del env[CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV]
+        if not env:
+            del raw["env"]
+    try:
+        mode = stat.S_IMODE(claude_settings.stat().st_mode)
+    except OSError:
+        mode = 0o644
+    try:
+        claude_settings.parent.mkdir(parents=True, exist_ok=True)
+        # ensure_ascii off: Claude Code writes this file as plain UTF-8, and
+        # people edit it by hand.
+        text = json.dumps(raw, indent=2, ensure_ascii=False) + "\n"
+        atomic_write_text(claude_settings, text, mode=mode)
+    except (OSError, UnicodeEncodeError) as e:
+        raise ConfigError(f"could not write {claude_settings}: {e}") from e
+    return True
+
+
+def read_account_check(claude_settings: Path) -> tuple[bool, list[int] | None]:
+    """Whether Claude Code's account check is off in its settings file, and a
+    marker that changes whenever the file is written ([mtime ns, inode, size];
+    None when it cannot be read).
+
+    Only the ``env`` block counts, set by cswap or by hand: this process's own
+    environment says nothing about the chats (the background service has its
+    own). A missing or unreadable file reads as "check on".
+    """
+    try:
+        with open(claude_settings, encoding="utf-8") as f:
+            info = os.fstat(f.fileno())
+            raw = json.load(f)
+    except (OSError, ValueError, RecursionError):
+        return False, None
+    env = raw.get("env") if isinstance(raw, dict) else None
+    off = isinstance(env, dict) and bool(env.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV))
+    return off, [info.st_mtime_ns, info.st_ino, info.st_size]
+
+
+def account_dialog_hint_due(backup_root: Path, claude_settings: Path) -> bool:
+    """Whether `cswap auto` should mention ``claude.disableAccountDialog``.
+
+    Yes while the variable is set neither in Claude Code's file nor in this
+    process's environment, which a Claude Code started from the same shell
+    shares, and the user has not answered with an explicit ``false``, which
+    is how someone who wants Claude Code to keep asking turns it off.
+    """
+    return (
+        explicit_disable_account_dialog(backup_root) is not False
+        and not os.environ.get(CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV)
+        and not read_account_check(claude_settings)[0]
+    )
 
 
 def load_ui_settings(backup_root: Path) -> UiSettings:
@@ -567,12 +710,15 @@ def format_setting_value(value) -> str:
     return str(value)
 
 
-def _read_raw_for_write(path: Path) -> dict:
+def _read_raw_for_write(
+    path: Path, *, remedy: str = "fix or delete it before changing settings"
+) -> dict:
     """Raw read for the config write path: a corrupt file errors, never {}.
 
     ``_read_raw``'s degrade-to-defaults is right for reads, but a
     read-modify-write starting from ``{}`` would replace a malformed (and
-    maybe hand-recoverable) file with a near-empty one.
+    maybe hand-recoverable) file with a near-empty one. ``remedy`` ends the
+    error; the default suits cswap's own file, which is safe to delete.
     """
     try:
         text = path.read_text(encoding="utf-8")
@@ -581,17 +727,11 @@ def _read_raw_for_write(path: Path) -> dict:
     except (OSError, UnicodeDecodeError) as e:
         raise ConfigError(f"could not read {path}: {e}") from e
     try:
-        raw = json.loads(text)
+        raw = json.loads(text.strip() or "{}")  # a touched, empty file is {}
     except json.JSONDecodeError as e:
-        raise ConfigError(
-            f"{path} is not valid JSON ({e}); fix or delete it before "
-            "changing settings"
-        ) from e
+        raise ConfigError(f"{path} is not valid JSON ({e}); {remedy}") from e
     if not isinstance(raw, dict):
-        raise ConfigError(
-            f"{path} is not a JSON object; fix or delete it before "
-            "changing settings"
-        )
+        raise ConfigError(f"{path} is not a JSON object; {remedy}")
     return raw
 
 
@@ -643,6 +783,7 @@ def effective_settings(backup_root: Path) -> list[tuple[SettingSpec, object, boo
     raw = _read_raw(settings_path(backup_root))
     loaded = {
         "autoswitch": load_settings(backup_root),
+        "claude": load_claude_settings(backup_root),
         "ui": load_ui_settings(backup_root),
         "updates": load_update_settings(backup_root),
     }

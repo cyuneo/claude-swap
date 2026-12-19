@@ -9,10 +9,11 @@ import os
 import sys
 
 from claude_swap import __version__, paths, printer
-from claude_swap.exceptions import ClaudeSwitchError
+from claude_swap.exceptions import ClaudeSwitchError, ConfigError
 from claude_swap.json_output import error_envelope
 from claude_swap.models import ACCOUNT_THRESHOLD_MAX, ACCOUNT_THRESHOLD_MIN
 from claude_swap.printer import (
+    abbreviate_path,
     accent,
     bolded,
     dimmed,
@@ -1331,10 +1332,24 @@ Examples:
         elif action == "list":
             if getattr(args, "json", False):
                 from claude_swap.live_identity import live_identity
+                from claude_swap.paths import get_claude_settings_path
+                from claude_swap.settings import (
+                    explicit_disable_account_dialog,
+                    read_account_check,
+                )
 
                 rows, block = _policy_view(switcher)
                 payload = {"schemaVersion": 1, "path": str(policy_path(root)),
                            "accounts": rows, "autoswitch": block}
+                # Additive: whether Claude Code's account check is off in its
+                # settings file (by hand or by cswap), and what the user chose
+                # here (claude.disableAccountDialog; null: never set).
+                payload["claude"] = {
+                    "accountDialogDisabled": read_account_check(
+                        get_claude_settings_path()
+                    )[0],
+                    "disableAccountDialogStored": explicit_disable_account_dialog(root),
+                }
                 # Additive, absent with no OAuth login: whose login the live
                 # credential is (at most one cached profile lookup).
                 live = live_identity(switcher)
@@ -1668,8 +1683,9 @@ Defaults live in settings.json in the backup root; flags override them.
         default=None,
         help=(
             "Hold a switch back while a chat is in the middle of a turn, at "
-            "most until the account really reaches its max line (a switch "
-            "stops every open chat; default: on)"
+            "most until the account really reaches its max line; with "
+            "claude.disableAccountDialog only for chats started before that "
+            "was set (default: on)"
         ),
     )
     parser.add_argument(
@@ -1717,8 +1733,13 @@ Defaults live in settings.json in the backup root; flags override them.
         return
 
     from claude_swap.autoswitch import AutoSwitchEngine, AutoSwitchEvent, pct_label
+    from claude_swap.paths import get_claude_settings_path
     from claude_swap.printer import accent, yellowed
-    from claude_swap.settings import load_settings, merged_with_cli
+    from claude_swap.settings import (
+        account_dialog_hint_due,
+        load_settings,
+        merged_with_cli,
+    )
 
     def jsonl_emit(event: AutoSwitchEvent) -> None:
         print(json.dumps(event.to_json()), flush=True)
@@ -1817,6 +1838,20 @@ Defaults live in settings.json in the backup root; flags override them.
                     f"{' (dry-run)' if args.dry_run else ''} — Ctrl-C to stop"
                 )
             )
+            # Only here: --json and --once feed scripts and cron logs, and a
+            # dry run never changes the login.
+            if not args.dry_run and account_dialog_hint_due(
+                switcher.backup_dir, get_claude_settings_path()
+            ):
+                print(
+                    muted(
+                        "Claude Code may refuse open sessions after an account "
+                        "switch. For unattended use, run `cswap config set "
+                        "claude.disableAccountDialog true` before starting "
+                        "Claude Code, or set it to false to hide this note."
+                    ),
+                    file=sys.stderr,
+                )
         sys.exit(engine.run_loop())
     except ClaudeSwitchError as e:
         if args.json:
@@ -1948,15 +1983,55 @@ def _config_command(argv: list[str]) -> None:
     which forgivingly clamps — so a typo'd key or out-of-range value errors
     loudly here instead of silently degrading at `cswap auto` time.
     """
+    from claude_swap.paths import get_claude_settings_path
     from claude_swap.settings import (
+        CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV,
         SETTING_SPECS,
+        apply_disable_account_dialog,
         effective_settings,
+        explicit_disable_account_dialog,
         format_setting_value,
         set_setting,
         setting_spec,
         settings_path,
         unset_setting,
     )
+
+    dialog_key = "claude.disableAccountDialog"
+
+    def apply_account_dialog(root, disable: bool, *, stored_before: bool | None) -> None:
+        """Carry claude.disableAccountDialog into Claude Code's settings file.
+
+        Called after cswap's own file has taken the new choice. Claude Code's
+        file is written last, and when that fails the key goes back to
+        ``stored_before`` (None: it was not set). So a command that ends in an
+        error changes neither choice, and Claude Code's check is never off
+        behind an error message.
+        """
+        claude_settings = get_claude_settings_path()
+        try:
+            changed = apply_disable_account_dialog(claude_settings, disable)
+        except ConfigError:
+            if stored_before is None:
+                unset_setting(root, dialog_key)
+            else:
+                set_setting(root, dialog_key, format_setting_value(stored_before))
+            raise
+        if not changed:
+            return
+        where = abbreviate_path(str(claude_settings))
+        print(
+            muted(
+                f"Set {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV}=1 in {where}. Claude "
+                "Code sessions started from now on continue after a switch "
+                "without asking, which shares the conversation's history "
+                "with the account switched to."
+                if disable
+                else f"Removed {CLAUDE_DISABLE_ACCOUNT_DIALOG_ENV} from {where}. "
+                "Claude Code sessions started from now on ask again."
+            ),
+            file=sys.stderr,
+        )
 
     key_lines = "\n".join(
         f"  {spec.dotted:<34}{spec.help} (default {format_setting_value(spec.default)})"
@@ -2063,10 +2138,19 @@ Examples:
             else:
                 print(format_setting_value(value))
         elif action == "set":
+            dialog_before = explicit_disable_account_dialog(root)
             value = set_setting(root, args.key, args.value)
+            if args.key == dialog_key:
+                apply_account_dialog(root, value, stored_before=dialog_before)
             print(f"{args.key} = {format_setting_value(value)}")
         elif action == "unset":
+            dialog_before = explicit_disable_account_dialog(root)
             if unset_setting(root, args.key):
+                # Only a stored true is undone in Claude Code's file, so an
+                # entry someone added by hand is not removed by clearing a
+                # key that never asked for it.
+                if args.key == dialog_key and dialog_before:
+                    apply_account_dialog(root, False, stored_before=True)
                 default = setting_spec(args.key).default
                 print(f"{args.key} unset (default: {format_setting_value(default)})")
             else:

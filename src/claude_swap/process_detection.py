@@ -337,16 +337,33 @@ def list_sessions(claude_dir: Path | None = None) -> list[ClaudeSession]:
     return scan_sessions(claude_dir)[0]
 
 
-def busy_chats(claude_dir: Path | None = None) -> int:
-    """How many live chats are in the middle of a turn: the ones an account
-    switch would cut off. Only the sessions of ``claude_dir`` (default: the
-    config dir whose login cswap switches); a `cswap run` profile keeps its
-    own. Never raises: a registry that cannot be read counts as none busy."""
+def _started_since(session: ClaudeSession, since: float | None) -> bool:
+    """Whether the chat's process started at ``since`` (epoch seconds) or
+    later; False for a start time that does not read (``startedAt`` is ms)."""
+    started = session.started_at
+    return (
+        since is not None
+        and isinstance(started, (int, float))
+        and not isinstance(started, bool)
+        and started >= since * 1000
+    )
+
+
+def busy_chats(
+    claude_dir: Path | None = None, *, check_off_since: float | None = None
+) -> int:
+    """How many live chats are in the middle of a turn that an account switch
+    would cut off. Only the sessions of ``claude_dir`` (default: the config
+    dir whose login cswap switches); a `cswap run` profile keeps its own.
+    ``check_off_since``: since when Claude Code's account check is known to be
+    off; chats started since go on after a switch and are not counted.
+    Never raises: a registry that cannot be read counts as none busy."""
     try:
         return len({
             s.session_id or s.pid
             for s in list_sessions(claude_dir)
             if isinstance(s.status, str) and s.status in BUSY_STATUSES
+            and not _started_since(s, check_off_since)
         })
     except Exception as exc:
         logger.debug("Could not read the session registry: %r", exc)

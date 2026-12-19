@@ -131,6 +131,197 @@ class TestBusyChats:
         assert busy_chats(other / ".claude") == 1
 
 
+    def test_chats_started_since_the_check_is_off(self, temp_home):
+        _chats(temp_home, "busy", startedAt=1_000_000)
+        assert busy_chats(check_off_since=None) == 1
+        assert busy_chats(check_off_since=1000.0) == 0
+        assert busy_chats(check_off_since=1000.001) == 1
+        for odd in (None, "1000000", True, []):
+            _chats(temp_home, "busy", startedAt=odd)
+            assert busy_chats(check_off_since=0.5) == 1
+
+
+VAR = "CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG"
+
+
+def _check(h, value) -> None:
+    """Claude Code's settings file with the variable at ``value`` (None: the
+    check is on); a string in braces is written as it is."""
+    path = h.temp_home / ".claude" / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    if isinstance(value, str) and value.startswith("{"):
+        path.write_text(value)
+        return
+    env = {} if value is None else {VAR: value}
+    path.write_text(json.dumps({"model": "opus", "env": {"OTHER": "x", **env}}))
+
+
+def _restart(h) -> None:
+    """Another process on the same files: nothing remembered."""
+    h.engine._check_off_since = None
+    h.engine._check_looked = False
+    h.engine._idle_waits = {}
+
+
+class TestAccountCheckOff:
+    """Claude Code's account check turned off: a switch does not cut the chats
+    started since, so only the older ones are waited for."""
+
+    BELOW = {"1": _u(20), "2": _u(5)}
+    OVER = {"1": _u(60), "2": _u(5)}
+
+    def _seen_off(self, temp_home, **kw):
+        h = _spread(temp_home, **kw)
+        _check(h, "1")
+        h.tick_with_usage(self.BELOW)
+        h.clock.advance(60)
+        return h
+
+    def test_a_chat_started_since_is_not_waited_for(self, temp_home):
+        h = self._seen_off(temp_home)
+        assert h.state()["accountCheckOffSince"] == h.clock.now - 60
+        _chats(h, "busy", startedAt=int((h.clock.now - 30) * 1000))
+        assert h.tick_with_usage(self.OVER) is TickOutcome.SWITCHED
+        assert not _waits(h)
+        assert h.state()["accountCheckOffSince"] == h.clock.now - 60
+
+    def test_a_chat_started_before_is(self, temp_home):
+        h = self._seen_off(temp_home)
+        _chats(h, "busy", "busy", startedAt=int((h.clock.now - 90) * 1000))
+        folder = h.temp_home / ".claude" / "sessions"
+        new = json.loads((folder / "1.json").read_text())
+        new["startedAt"] = int((h.clock.now - 10) * 1000)
+        (folder / "1.json").write_text(json.dumps(new))
+        assert h.tick_with_usage(self.OVER) is TickOutcome.NO_ACTION
+        assert _waits(h)[0].waiting_idle["busy"] == 1
+
+    def test_turned_on_again_everything_is_waited_for(self, temp_home):
+        h = self._seen_off(temp_home)
+        _chats(h, "busy", startedAt=int(h.clock.now * 1000))
+        _check(h, None)
+        assert h.tick_with_usage(self.OVER) is TickOutcome.NO_ACTION
+        assert "accountCheckOffSince" not in h.state()
+        assert "accountCheckFile" not in h.state()
+        # off once more: the time starts over, the chat is older than that
+        h.clock.advance(60)
+        _check(h, "1")
+        assert h.tick_with_usage(self.OVER) is TickOutcome.NO_ACTION
+        assert h.state()["accountCheckOffSince"] == h.clock.now
+
+    @pytest.mark.parametrize("text", ["{nope", '{"env": "x"}', None])
+    def test_an_unreadable_file_counts_as_on(self, temp_home, text):
+        h = self._seen_off(temp_home)
+        _chats(h, "busy", startedAt=int(h.clock.now * 1000))
+        if text is None:
+            (h.temp_home / ".claude" / "settings.json").unlink()
+        else:
+            _check(h, text)
+        assert h.tick_with_usage(self.OVER) is TickOutcome.NO_ACTION
+        assert len(_waits(h)) == 1
+
+    def test_the_engines_own_environment_does_not_count(self, temp_home, monkeypatch):
+        monkeypatch.setenv(VAR, "1")
+        h = _spread(temp_home)
+        _check(h, None)
+        _chats(h, "busy", startedAt=int((h.clock.now + 5) * 1000))
+        assert h.tick_with_usage(self.OVER) is TickOutcome.NO_ACTION
+        assert "accountCheckOffSince" not in h.state()
+
+    def test_kept_over_a_restart_while_the_file_is_the_same(self, temp_home):
+        h = self._seen_off(temp_home)
+        since = h.state()["accountCheckOffSince"]
+        _restart(h)
+        h.clock.advance(7200)
+        h.tick_with_usage(self.BELOW)
+        assert h.state()["accountCheckOffSince"] == since
+
+    def test_starts_over_when_the_file_changed_while_no_engine_ran(self, temp_home):
+        h = self._seen_off(temp_home)
+        _restart(h)
+        _check(h, None)
+        _check(h, "yes")
+        h.clock.advance(7200)
+        h.tick_with_usage(self.BELOW)
+        assert h.state()["accountCheckOffSince"] == h.clock.now
+
+    def test_another_edit_of_the_file_does_not_start_it_over(self, temp_home):
+        h = self._seen_off(temp_home)
+        since = h.state()["accountCheckOffSince"]
+        _check(h, "yes")
+        h.tick_with_usage(self.BELOW)
+        assert h.state()["accountCheckOffSince"] == since
+        _restart(h)  # the marker followed the edit
+        h.tick_with_usage(self.BELOW)
+        assert h.state()["accountCheckOffSince"] == since
+
+    @pytest.mark.parametrize("saved", ["x", True, None, 9e12])
+    def test_a_damaged_record_starts_over(self, temp_home, saved):
+        h = self._seen_off(temp_home)
+        _restart(h)
+        h.engine._mutate_state(lambda s: s.update(accountCheckOffSince=saved))
+        h.tick_with_usage(self.BELOW)
+        assert h.state()["accountCheckOffSince"] == h.clock.now
+
+    def test_turned_on_between_the_decision_and_the_switch(self, temp_home):
+        h = self._seen_off(temp_home)
+        _chats(h, "busy", startedAt=int(h.clock.now * 1000))
+        real = h.engine._perform
+
+        def perform(*args, **kwargs):
+            _check(h, None)
+            return real(*args, **kwargs)
+
+        with patch.object(h.engine, "_perform", side_effect=perform):
+            assert h.tick_with_usage(self.OVER) is TickOutcome.NO_ACTION
+        assert len(_waits(h)) == 1
+        assert "accountCheckOffSince" not in h.state()
+        assert h.state()["waitingIdle"]["account"] == "1"
+
+    def test_dry_run_writes_nothing(self, temp_home):
+        h = _spread(temp_home)
+        h.engine = h._make_engine(dry_run=True)
+        _check(h, "1")
+        h.tick_with_usage(self.BELOW)
+        assert h.engine._check_off_since == h.clock.now
+        _chats(h, "busy", startedAt=int(h.clock.now * 1000))
+        h.tick_with_usage(self.OVER)
+        assert _switches(h)[0].dry_run and not _waits(h)
+        assert h.state() == {}
+
+    def test_a_state_file_that_cannot_be_written(self, temp_home):
+        h = _spread(temp_home)
+        _check(h, "1")
+        with patch.object(h.engine, "_mutate_state", side_effect=OSError("full")):
+            assert h.tick_with_usage(self.BELOW) is TickOutcome.NO_ACTION
+        h.clock.advance(60)
+        _chats(h, "busy", startedAt=int((h.clock.now - 30) * 1000))
+        assert h.tick_with_usage(self.OVER) is TickOutcome.SWITCHED
+
+    def test_policy_list_json(self, temp_home, capsys):
+        from claude_swap import cli
+
+        h = _spread(temp_home)
+
+        def claude():
+            with patch("os.geteuid", return_value=1000, create=True):
+                cli._policy_command(["list", "--json"])
+            return json.loads(capsys.readouterr().out)["claude"]
+
+        assert claude() == {
+            "accountDialogDisabled": False, "disableAccountDialogStored": None,
+        }
+        _check(h, "1")  # by hand
+        assert claude() == {
+            "accountDialogDisabled": True, "disableAccountDialogStored": None,
+        }
+        set_setting(h.switcher.backup_dir, "claude.disableAccountDialog", "false")
+        assert claude() == {
+            "accountDialogDisabled": True, "disableAccountDialogStored": False,
+        }
+        _check(h, "{nope")
+        assert claude()["accountDialogDisabled"] is False
+
+
 class TestBetweenTheLines:
     def test_a_busy_chat_holds_a_spread_move_back(self, temp_home):
         h = _spread(temp_home)

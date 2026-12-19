@@ -75,7 +75,11 @@ from claude_swap.exceptions import ClaudeSwitchError, LockError
 from claude_swap.json_output import SCHEMA_VERSION, USAGE_TOKEN_EXPIRED
 from claude_swap.lines import BindingWindow, binding_window, window_line
 from claude_swap.locking import FileLock
-from claude_swap.paths import get_credentials_path, get_global_config_path
+from claude_swap.paths import (
+    get_claude_settings_path,
+    get_credentials_path,
+    get_global_config_path,
+)
 from claude_swap.poll_policy import (
     ESCALATION_MARGIN_PCT,
     RESET_SLACK_S,
@@ -88,6 +92,7 @@ from claude_swap.settings import (
     load_settings,
     parse_model_names,
     pause_active,
+    read_account_check,
     settings_path,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
@@ -121,6 +126,8 @@ SCHEDULE_WAIT_MAX_S = 30 * 60.0
 WAIT_GAP_MAX_S = 3600.0
 # The state file's records of a wait (see AutoSwitchEngine._idle_waits).
 _WAIT_KEYS = ("waitingIdle", "waitingSchedule")
+# ... and of Claude Code's account check being off (_account_check_off_since).
+_CHECK_KEYS = ("accountCheckOffSince", "accountCheckFile")
 # What an account without any burn rate of its own is taken to burn (points a
 # minute, the fastest seen; see burn_line.py) when readings do not come at
 # the normal pace (a recent 429, a backoff, a hold): a wait must not run past
@@ -1258,6 +1265,11 @@ class AutoSwitchEngine:
         self._idle_terms: _IdleTerms | None = None
         self._idle_waited = False
         self._idle_waits: dict[str, dict] = {}
+        # Claude Code's account check (the variable in its settings file):
+        # since when this engine has seen it off without interruption, None
+        # while it is on; looked: whether this process has read it yet.
+        self._check_off_since: float | None = None
+        self._check_looked = False
         # Whether a schedule asks for a move: yes now (due), and not
         # certainly over (open; None: this tick could not tell).
         self._schedule_due = False
@@ -2600,6 +2612,7 @@ class AutoSwitchEngine:
         settings = self.settings
         self._paused_until = self._current_pause()
         state = self._read_state()
+        self._account_check_off_since()
         if not self.dry_run:
             # Dry-run must not write anything, so recovered quarantines are
             # only released (state mutation) on real ticks.
@@ -4880,6 +4893,63 @@ class AutoSwitchEngine:
                 return True
         return False
 
+    def _account_check_off_since(self, state: dict | None = None) -> float | None:
+        """Since when Claude Code's account check is off as far as this engine
+        knows, or None while it is on: chats started since go on after a
+        switch, so nothing waits for them.
+
+        Read from the settings file each time. The first look of a process
+        takes over the state file's time (``accountCheckOffSince``) only when
+        the settings file was not written since the engine last looked
+        (``accountCheckFile``, its marker): otherwise the check may have been
+        on in between, and the time starts now. ``state``: as in
+        ``_wait_for_idle``. Dry-run keeps it in memory; a failed write does
+        too and is logged, never raised."""
+        off, marker = read_account_check(get_claude_settings_path())
+        stored = self._read_state() if state is None else state
+        since = self._check_off_since
+        if not off:
+            since = None
+        elif since is None:
+            now = self.clock()
+            since = now
+            saved = stored.get("accountCheckOffSince")
+            if (
+                not self._check_looked
+                and stored.get("accountCheckFile") == marker
+                and isinstance(saved, (int, float))
+                and not isinstance(saved, bool)
+                and saved <= now
+            ):
+                since = saved
+        self._check_off_since = since
+        self._check_looked = True
+        new = (
+            {}
+            if since is None
+            else {"accountCheckOffSince": since, "accountCheckFile": marker}
+        )
+        if self.dry_run or new == {
+            key: stored[key] for key in _CHECK_KEYS if key in stored
+        }:
+            return since
+
+        def store(target: dict) -> None:
+            for key in _CHECK_KEYS:
+                target.pop(key, None)
+            target.update(new)
+
+        try:
+            if state is None:
+                self._mutate_state(store)
+            else:
+                store(state)
+                state["schemaVersion"] = STATE_SCHEMA_VERSION
+                atomic_write_json(self.state_path, state)
+        except (OSError, LockError) as exc:
+            _logger.debug("account check state not saved: %s", exc)
+        return since
+
     def _wait_for_idle(self, state: dict | None = None) -> bool:
         """Whether this tick's move waits because a chat is mid-turn; says so
         when it does. ``state``: the state file's content when the caller
@@ -4887,7 +4957,7 @@ class AutoSwitchEngine:
         terms = self._idle_terms
         if terms is None:
             return False
-        busy = busy_chats()
+        busy = busy_chats(check_off_since=self._account_check_off_since(state))
         if not busy:
             return False
         self._idle_waited = True
