@@ -119,6 +119,15 @@ SCHEDULE_WAIT_MAX_S = 30 * 60.0
 # A wait picked up again after a longer silence than this (engine stopped,
 # machine asleep) is a new one. Wide enough for a cron-driven ``--once``.
 WAIT_GAP_MAX_S = 3600.0
+# The state file's records of a wait (see AutoSwitchEngine._idle_waits).
+_WAIT_KEYS = ("waitingIdle", "waitingSchedule")
+# What an account without any burn rate of its own is taken to burn (points a
+# minute, the fastest seen; see burn_line.py) when readings do not come at
+# the normal pace (a recent 429, a backoff, a hold): a wait must not run past
+# the max line unseen.
+UNKNOWN_BURN_PER_MIN = 10.0
+# Reasons of a tick where the user keeps the account: a schedule starts over.
+_SCHEDULE_ENDING_REASONS = ("paused", "manual-hold")
 # Reasons of a tick that could not judge the move: it does not end a wait.
 _WAIT_KEEPING_REASONS = ("stale-usage", "active-usage-unknown", "active-idle")
 
@@ -1105,12 +1114,15 @@ def _headroom_by_account(
 @dataclass(frozen=True)
 class _IdleTerms:
     """A move that may wait for idle chats, and what ends the wait: the
-    window and max line (``force_at``), or SCHEDULE_WAIT_MAX_S (``timed``)."""
+    window and max line (``force_at``), or SCHEDULE_WAIT_MAX_S (``timed``).
+    ``entry``: the account's usage row when its next poll is too late for the
+    max line and has to come sooner, else None."""
 
     account: str
     trigger: str
     force_at: dict | None
     timed: bool
+    entry: object = None
 
 
 class AutoSwitchEngine:
@@ -1239,11 +1251,24 @@ class AutoSwitchEngine:
         # When the burn-rate line last brought a poll forward (trailing hour).
         self._burn_urgent_at: list[float] = []
         # Waiting for idle chats: the terms of this tick's move (None: go
-        # now), whether the tick met a busy chat, and the wait going on
-        # ({account, trigger, since, seen}; kept in the state file too).
+        # now), whether the tick met a busy chat, and the waits going on
+        # ({account, trigger, since, seen}; kept in the state file too):
+        # "waitingIdle", the move held back, and "waitingSchedule", how long a
+        # schedule has been waiting, whatever the trigger of a single tick.
         self._idle_terms: _IdleTerms | None = None
         self._idle_waited = False
-        self._idle_wait: dict | None = None
+        self._idle_waits: dict[str, dict] = {}
+        # Whether a schedule asks for a move: yes now (due), and not
+        # certainly over (open; None: this tick could not tell).
+        self._schedule_due = False
+        self._schedule_open: bool | None = None
+        # The active account's burn per window: its own rate, the last one
+        # known when readings are too far apart for a new one, and the rate
+        # in use (its own or carried over).
+        self._own_rates: dict[str, float] = {}
+        self._used_rates: dict[str, float | None] = {}
+        # The last poll brought forward: (account, its reading's time, when).
+        self._poll_moved: tuple[str, float | None, float] | None = None
 
     # -- state file ---------------------------------------------------------
 
@@ -1783,6 +1808,22 @@ class AutoSwitchEngine:
         thresholds: Mapping[str, float] | float,
     ) -> bool:
         """Is some other account inside its own time window and usable now?"""
+        return any(
+            st.known and not st.blocked
+            for st in self._scheduled_statuses(
+                policy, current, quarantined, usage, thresholds
+            )
+        )
+
+    def _scheduled_statuses(
+        self,
+        policy: PolicyTable,
+        current: str,
+        quarantined: set[str],
+        usage: dict[str, dict | str | None],
+        thresholds: Mapping[str, float] | float,
+    ) -> list[AccountPolicyStatus]:
+        """The other accounts inside their own time window, reserves aside."""
         others = [
             n
             for n in self.switcher.switchable_account_numbers()
@@ -1790,10 +1831,41 @@ class AutoSwitchEngine:
             and n not in quarantined
             and self.switcher.account_kind_for(n) != "api_key"
         ]
-        return any(
-            st.scheduled_now and st.known and not st.blocked and not st.reserve
+        return [
+            st
             for st in self._policy_statuses(policy, others, usage, thresholds).values()
-        )
+            if st.scheduled_now and not st.reserve
+        ]
+
+    def _note_schedule(
+        self,
+        policy: PolicyTable | None,
+        active: AccountPolicyStatus | None,
+        current: str,
+        quarantined: set[str],
+        usage: dict[str, dict | str | None],
+        real_usage: dict[str, dict | str | None],
+        thresholds: ThresholdMap,
+    ) -> None:
+        """Set ``_schedule_due`` (a schedule asks for a move now) and
+        ``_schedule_open``. The second is judged on the real readings, and an
+        account in its time window that cannot be read still counts: neither
+        a failed read nor a moving burn rate ends the wait of a schedule."""
+        self._schedule_due = self._schedule_open = False
+        if not policy:
+            return
+        if active is not None and active.off_schedule:
+            self._schedule_due = self._schedule_open = True
+        elif active is None or not active.scheduled_now:
+            self._schedule_due = self._scheduled_account_ready(
+                policy, current, quarantined, usage, thresholds
+            )
+            self._schedule_open = self._schedule_due or any(
+                not st.blocked
+                for st in self._scheduled_statuses(
+                    policy, current, quarantined, real_usage, thresholds
+                )
+            )
 
     # -- tick -----------------------------------------------------------------
 
@@ -1806,6 +1878,8 @@ class AutoSwitchEngine:
         self._tick_record = {}
         self._idle_terms = None
         self._idle_waited = False
+        self._schedule_due = False
+        self._schedule_open = None
         outcome = self._tick_guarded()
         self._end_idle_wait(outcome)
         self._last_tick_at = self.clock()
@@ -1818,6 +1892,11 @@ class AutoSwitchEngine:
     def _tick_guarded(self) -> TickOutcome:
         try:
             outcome = self._tick_inner()
+            terms = self._idle_terms
+            if self._idle_waited and terms is not None and terms.entry is not None:
+                now = self.clock()
+                self._bring_poll_forward(terms.account, terms.entry, now)
+                self._save_burn_state(now)
             self._persist_health_counters(self._health_account)
             return outcome
         except ClaudeSwitchError as e:
@@ -2040,6 +2119,7 @@ class AutoSwitchEngine:
                     },
                 )
             self._burn_active = current
+            self._own_rates = {}
             # A margin latched in an earlier stint here is not this workload's:
             # it would hold the line down past RELEASE_S on arrival.
             for key in ("five_hour", "seven_day"):
@@ -2101,14 +2181,21 @@ class AutoSwitchEngine:
         for key in ("five_hour", "seven_day"):
             track = self._burn_tracks.setdefault((current, key), bl.WindowTrack())
             reading = window(usage.get(current), key)
+            new_reading = False
             if learn and reading is not None and fetched_at is not None:
-                track.add(fetched_at, reading[0], reading[1])
+                new_reading = track.add(fetched_at, reading[0], reading[1])
             # Only readings since the account became active: on one used an
             # hour ago the idle time would read as a slow workload.
             rate = own_rate = track.rate(now, carry_at)
             if rate is None and now - carry_at <= bl.CARRY_S:
                 rate = carried.get(key)
             rates[key] = rate
+            self._used_rates[key] = rate
+            if own_rate is not None and (
+                new_reading or own_rate > self._own_rates.get(key, 0.0)
+            ):
+                # Between readings the samples only age out of the rate.
+                self._own_rates[key] = own_rate
             # Own readings only: a carried rate may be over already, and hops
             # on it could chain with nothing to correct them.
             if reading is not None and own_rate is not None:
@@ -2347,31 +2434,50 @@ class AutoSwitchEngine:
             return
         self._bring_poll_forward(num, entry, now)
 
-    def _bring_poll_forward(self, num: str, entry: object, now: float) -> None:
-        """The active account's next poll at the urgent cadence, within the
-        limits ``_maybe_poll_urgently`` lists."""
+    def _urgent_poll_at(self, num: str, entry: object, now: float) -> float | None:
+        """When the active account's next poll could come at the urgent
+        cadence, within the limits ``_maybe_poll_urgently`` lists; None when
+        it cannot come any sooner than planned."""
         next_poll = getattr(entry, "next_poll_at", None)
         if self.dry_run or next_poll is None or self._paused_until is not None:
-            return
+            return None
         if entry.recent_429(now) or entry.in_backoff(now) or entry.held(now):
-            return
+            return None
         target = max(now, (entry.fetched_at or now) + poll_policy.URGENT_INTERVAL_S)
         if target >= next_poll:
-            return
-        self._burn_urgent_at = [t for t in self._burn_urgent_at if now - t < 3600.0]
-        if len(self._burn_urgent_at) >= poll_policy.BURN_URGENT_MAX_PER_HOUR:
-            return
+            return None
+        if self._poll_moved is not None:
+            moved_num, moved_reading, moved_to = self._poll_moved
+            if (moved_num, moved_reading) == (num, entry.fetched_at):
+                return moved_to  # done already, by this reading's own tick
+        recent = [t for t in self._burn_urgent_at if now - t < 3600.0]
+        if len(recent) >= poll_policy.BURN_URGENT_MAX_PER_HOUR:
+            return None
         # Under a manual hold the reading only matters when the hold yields
         # to the line (manualHoldRespectsLine).
         if not self.settings.manual_hold_respects_line and self._manual_hold_until(num):
+            return None
+        return target
+
+    def _bring_poll_forward(self, num: str, entry: object, now: float) -> None:
+        """The active account's next poll at the urgent cadence, within the
+        limits ``_maybe_poll_urgently`` lists; once per reading."""
+        target = self._urgent_poll_at(num, entry, now)
+        if target is None or (
+            self._poll_moved is not None
+            and self._poll_moved[:2] == (num, entry.fetched_at)
+        ):
             return
-        self._burn_urgent_at.append(now)
+        self._burn_urgent_at = [
+            *(t for t in self._burn_urgent_at if now - t < 3600.0), now
+        ]
         ident = self.switcher.account_identity(num)
         try:
             self.switcher._usage_store.set_poll_plan(
                 {num: (target, poll_policy.URGENT_INTERVAL_S)},
                 {num: (ident["email"], ident["organizationUuid"] or "")},
             )
+            self._poll_moved = (num, entry.fetched_at, target)
         except (OSError, ValueError):
             pass
 
@@ -2674,6 +2780,10 @@ class AutoSwitchEngine:
             )
             return TickOutcome.NO_ACTION
 
+        self._note_schedule(
+            policy, active_status, current, quarantined, usage, real_usage,
+            thresholds,
+        )
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         if active_headroom is not None:
@@ -2707,15 +2817,7 @@ class AutoSwitchEngine:
                     # soon as one qualifies (ranking only offers normal tiers
                     # to this trigger), otherwise hold.
                     trigger = "reserve-return"
-                elif (
-                    policy
-                    and not (
-                        active_status is not None and active_status.scheduled_now
-                    )
-                    and self._scheduled_account_ready(
-                        policy, current, quarantined, usage, thresholds
-                    )
-                ):
+                elif self._schedule_due:
                     # Another account's time window is open and it still has
                     # room: that window is when it is meant to be used.
                     trigger = "schedule"
@@ -2761,7 +2863,10 @@ class AutoSwitchEngine:
                     reason=active_policy.reason(),
                 )
                 if active_policy.blocking_window() is None and (
-                    self._idle_wait_record(current, trigger, state) is not None
+                    self._idle_wait_record(
+                        "waitingIdle", current, trigger, state
+                    )
+                    is not None
                 ):
                     # Off its schedule and waiting for idle chats since an
                     # earlier tick: said once, not every tick of the wait.
@@ -3099,14 +3204,10 @@ class AutoSwitchEngine:
             # A busy chat holds the move back: before the refetch below, which
             # is only worth its requests when a switch is about to happen.
             self._idle_terms = self._idle_terms_for(
-                trigger, current, quarantined, usage, real_usage, policy,
-                active_policy, thresholds, settings,
+                trigger, current, entries.get(current), quarantined, usage,
+                real_usage, policy, active_policy, thresholds, settings,
             )
             if self._wait_for_idle():
-                self._watch_max_line(
-                    trigger, current, entries, real_usage, policy, thresholds,
-                    settings, decided_now,
-                )
                 return TickOutcome.NO_ACTION
             # The personal-policy triggers take the same two-phase commit:
             # personal limits sit far below the global escalation band, so
@@ -3370,14 +3471,10 @@ class AutoSwitchEngine:
             return TickOutcome.BLOCKED
 
         self._idle_terms = self._idle_terms_for(
-            trigger, current, quarantined, usage, real_usage, policy,
-            active_policy, thresholds, settings,
+            trigger, current, entries.get(current), quarantined, usage,
+            real_usage, policy, active_policy, thresholds, settings,
         )
         if self._wait_for_idle():
-            self._watch_max_line(
-                trigger, current, entries, real_usage, policy, thresholds,
-                settings, decided_now,
-            )
             return TickOutcome.NO_ACTION
 
         # -- freshen + switch ----------------------------------------------
@@ -4499,8 +4596,9 @@ class AutoSwitchEngine:
             # nulls then runs the wrong legs. Record it directly so the
             # reader never has to guess.
             state["leftTrigger"] = trigger
-            state.pop("waitingIdle", None)
-            self._idle_wait = None
+            for key in _WAIT_KEYS:
+                state.pop(key, None)
+            self._idle_waits = {}
             atomic_write_json(self.state_path, state)
 
         self._emit(
@@ -4649,6 +4747,7 @@ class AutoSwitchEngine:
         self,
         trigger: str,
         current: str,
+        entry: object,
         quarantined: set[str],
         usage: dict[str, dict | str | None],
         real_usage: dict[str, dict | str | None],
@@ -4660,10 +4759,11 @@ class AutoSwitchEngine:
         """What this move waits for, or None when it goes at once: the account
         cannot serve (at-limit, failover, quarantined, disabled), its REAL
         reading is at a max line (its own limit, the threshold or the weekly
-        line; no burn or spread margin), or its own burn rate reaches 100%
-        before the next check. So a departure waits between the lowered line
-        and the max line only; the voluntary moves wait for as long as it
-        takes, and the two about a schedule at most SCHEDULE_WAIT_MAX_S."""
+        line; no burn or spread margin) or would be by the next reading at
+        its own burn rate, or that rate reaches 100% before the next check.
+        So a departure waits between the lowered line and the max line only;
+        the voluntary moves wait for as long as it takes, and any move while
+        a schedule asks for one at most SCHEDULE_WAIT_MAX_S."""
         if not settings.wait_for_idle or trigger in ("at-limit", "failover"):
             return None
         if current in quarantined or self.switcher.is_account_disabled(current):
@@ -4671,6 +4771,7 @@ class AutoSwitchEngine:
         if self._own_burn_escape or self._burn_last_chance:
             return None
         force_at = None
+        limits = self._window_limits(current, policy, thresholds, settings)
         if active_policy is not None:
             # max_7d is today's limit under --per-day; the windows carry it.
             real, lowered = (
@@ -4679,6 +4780,7 @@ class AutoSwitchEngine:
             )
             if real.blocking_window() is not None:
                 return None
+            limits = (real.max_5h, real.max_7d)
             window = lowered.blocking_window()
             if window is not None:
                 force_at = {"window": window.label, "pct": window.limit}
@@ -4693,13 +4795,90 @@ class AutoSwitchEngine:
             )
             if binding is not None and binding.over:
                 force_at = {"window": binding.label, "pct": binding.line}
+        now = self.clock()
+        planned = self._next_reading_at(entry, now)
+        sooner = self._urgent_poll_at(current, entry, now)
+        possible = planned if sooner is None else min(planned, sooner)
+        value = real_usage.get(current)
+        own = self._own_rates
+        longest = poll_policy.ACTIVE_MAX_INTERVAL_S * (1.0 + poll_policy.JITTER_FRAC)
+        if not own and entry is not None and (
+            entry.recent_429(now) or possible - (entry.fetched_at or now) > longest
+        ):
+            own = {"five_hour": UNKNOWN_BURN_PER_MIN}
+        if self._reaches_line(value, entry, possible, limits, own, now):
+            return None
         return _IdleTerms(
             account=current,
             trigger=trigger,
             force_at=force_at if trigger == "proactive" else None,
-            # policy-limit with no window at its limit: off its schedule.
-            timed=trigger in ("schedule", "policy-limit"),
+            timed=self._schedule_due,
+            entry=(
+                entry
+                if sooner is not None
+                and self._reaches_line(
+                    value, entry, planned, limits, {**self._used_rates, **own}, now
+                )
+                else None
+            ),
         )
+
+    def _next_reading_at(self, entry: object, now: float) -> float:
+        """When the active account's next reading is due as things are planned:
+        what the collector may do (``usage_store._row_eligible``) and when the
+        scheduler asks for it (``_collect_scheduled_usage``)."""
+        fetched = getattr(entry, "fetched_at", None)
+        if fetched is None:
+            fetched = now
+        due = getattr(entry, "next_poll_at", None)
+        if due is None:
+            due = fetched + poll_policy.MIN_INTERVAL_S
+        elif (getattr(entry, "poll_interval_s", None) or 0.0) > (
+            poll_policy.ACTIVE_MAX_INTERVAL_S
+        ):
+            due = min(due, fetched + poll_policy.ACTIVE_MAX_INTERVAL_S)
+        backoff = getattr(entry, "backoff_until", None)
+        if backoff is not None:
+            due = max(due, backoff)
+        held = getattr(entry, "held_until", None)
+        if held is not None and held > now:
+            # Readings are handed over instead (the status line, another
+            # machine): the next one after the longest gap there was lately,
+            # or, when that has passed, only once the hold ends.
+            track = self._burn_tracks.get((self._burn_active, "five_hour"))
+            times = [s.t for s in track.samples] if track is not None else []
+            gaps = [b - a for a, b in zip(times, times[1:])]
+            handed = fetched + max(gaps) if gaps else held
+            due = handed if now < handed < held else held
+        return max(due, now)
+
+    def _reaches_line(
+        self,
+        value: dict | str | None,
+        entry: object,
+        due: float,
+        limits: tuple[float, float],
+        rates: Mapping[str, float | None],
+        now: float,
+    ) -> bool:
+        """Whether a window is at its max line by the time a reading due at
+        ``due`` is taken and acted on, at its burn rate since the last one."""
+        fetched = getattr(entry, "fetched_at", None)
+        ahead = bl.lead_seconds(
+            due - (now if fetched is None else fetched),
+            self.settings.interval_seconds,
+        )
+        for key, limit in zip(("five_hour", "seven_day"), limits):
+            window = value.get(key) if isinstance(value, dict) else None
+            pct = window.get("pct") if isinstance(window, dict) else None
+            rate = rates.get(key)
+            if (
+                isinstance(pct, (int, float))
+                and rate
+                and pct + rate * ahead / 60.0 >= limit
+            ):
+                return True
+        return False
 
     def _wait_for_idle(self, state: dict | None = None) -> bool:
         """Whether this tick's move waits because a chat is mid-turn; says so
@@ -4713,18 +4892,26 @@ class AutoSwitchEngine:
             return False
         self._idle_waited = True
         now = self.clock()
-        since = self._note_idle_wait(terms, now, state)
-        force_time = since + SCHEDULE_WAIT_MAX_S if terms.timed else None
+        since, schedule_since = self._note_idle_wait(terms, now, state)
+        force_time = (
+            None if schedule_since is None else schedule_since + SCHEDULE_WAIT_MAX_S
+        )
         if force_time is not None and now >= force_time:
             return False
+        stamp = (
+            None
+            if force_time is None
+            else time.strftime("%H:%M", time.localtime(force_time))
+        )
         if terms.force_at is not None:
             until = (
                 f"switching anyway at {terms.force_at['window']} "
-                f"{pct_label(terms.force_at['pct'])}%, or sooner if 100% is "
-                "in reach"
+                f"{pct_label(terms.force_at['pct'])}%, or sooner if the next "
+                "reading may be past it"
             )
-        elif force_time is not None:
-            stamp = time.strftime("%H:%M", time.localtime(force_time))
+            if stamp is not None:
+                until += f"; at {stamp} at the latest"
+        elif stamp is not None:
             until = f"switching anyway at {stamp}"
         else:
             until = "not about a limit, so no forced switch"
@@ -4743,14 +4930,14 @@ class AutoSwitchEngine:
         return True
 
     def _idle_wait_record(
-        self, account: str, trigger: str, state: Mapping
+        self, key: str, account: str, trigger: str, state: Mapping
     ) -> dict | None:
-        """The wait of this very move going on since an earlier tick (this
-        process's, or the state file's after a restart or beside another
-        engine: the older one), else None."""
+        """The wait going on since an earlier tick (this process's, or the
+        state file's after a restart or beside another engine: the older
+        one), else None. ``key``: one of ``_WAIT_KEYS``."""
         now = self.clock()
         found = []
-        for rec in (self._idle_wait, state.get("waitingIdle")):
+        for rec in (self._idle_waits.get(key), state.get(key)):
             if not isinstance(rec, dict):
                 continue
             since, seen = rec.get("since"), rec.get("seen")
@@ -4770,80 +4957,73 @@ class AutoSwitchEngine:
 
     def _note_idle_wait(
         self, terms: _IdleTerms, now: float, state: dict | None
-    ) -> float:
-        """Record the wait and return when it started. Dry-run keeps it in
-        memory; a failed write does too and is logged, never raised."""
-        rec = self._idle_wait_record(
-            terms.account, terms.trigger,
-            self._read_state() if state is None else state,
-        )
-        since = now if rec is None else rec["since"]
-        new = {
-            "account": terms.account,
-            "trigger": terms.trigger,
-            "since": since,
-            "seen": now,
-        }
-        self._idle_wait = new
+    ) -> tuple[float, float | None]:
+        """Record the wait; returns when it started, and when the schedule
+        asking for a move started to wait (None: none does). Dry-run keeps
+        it in memory; a failed write does too and is logged, never raised."""
+        stored = self._read_state() if state is None else state
+        new = {}
+        # Its own record: a tick with another trigger does not restart it.
+        kinds = {"waitingIdle": terms.trigger}
+        if terms.timed:
+            kinds["waitingSchedule"] = "schedule"
+        for key, trigger in kinds.items():
+            rec = self._idle_wait_record(key, terms.account, trigger, stored)
+            new[key] = {
+                "account": terms.account,
+                "trigger": trigger,
+                "since": now if rec is None else rec["since"],
+                "seen": now,
+            }
+        self._idle_waits.update(new)
+        since = new["waitingIdle"]["since"]
+        schedule_since = None
+        if terms.timed:
+            schedule_since = new["waitingSchedule"]["since"]
+            if terms.trigger in ("schedule", "policy-limit"):
+                since = schedule_since
         if self.dry_run:
-            return since
+            return since, schedule_since
         try:
             if state is None:
-                self._mutate_state(lambda s: s.update(waitingIdle=new))
+                self._mutate_state(lambda s: s.update(new))
             else:
                 state["schemaVersion"] = STATE_SCHEMA_VERSION
-                state["waitingIdle"] = new
+                state.update(new)
                 atomic_write_json(self.state_path, state)
         except (OSError, LockError) as exc:
             _logger.debug("idle wait not saved: %s", exc)
-        return since
+        return since, schedule_since
 
     def _end_idle_wait(self, outcome: TickOutcome) -> None:
-        """Forget the wait after a tick that did not need one. A tick that
-        could not judge the move (an error, no usable reading) keeps it."""
-        if (
-            self._idle_waited
-            or outcome is TickOutcome.ERROR
-            or self._tick_record.get("reason") in _WAIT_KEEPING_REASONS
-        ):
+        """Forget the waits that are over. A tick that could not judge the
+        move (an error, no usable reading) keeps both; a schedule's lasts
+        until the schedule no longer asks for a move or the user keeps the
+        account."""
+        reason = self._tick_record.get("reason")
+        if outcome is TickOutcome.ERROR:
             return
-        self._idle_wait = None
-        if self.dry_run or "waitingIdle" not in self._read_state():
+        over = []
+        if not self._idle_waited and reason not in _WAIT_KEEPING_REASONS:
+            over.append("waitingIdle")
+        if self._schedule_open is False or reason in _SCHEDULE_ENDING_REASONS:
+            over.append("waitingSchedule")
+        for key in over:
+            self._idle_waits.pop(key, None)
+        if self.dry_run or not over:
             return
+        stored = self._read_state()
+        if not any(key in stored for key in over):
+            return
+
+        def drop(state: dict) -> None:
+            for key in over:
+                state.pop(key, None)
+
         try:
-            self._mutate_state(lambda s: s.pop("waitingIdle", None))
+            self._mutate_state(drop)
         except (OSError, LockError) as exc:
             _logger.debug("idle wait not cleared: %s", exc)
-
-    def _watch_max_line(
-        self,
-        trigger: str,
-        current: str,
-        entries: Mapping,
-        real_usage: dict[str, dict | str | None],
-        policy: PolicyTable | None,
-        thresholds: ThresholdMap,
-        settings: AutoSwitchSettings,
-        now: float,
-    ) -> None:
-        """While a departure waits, read the account sooner when it would
-        reach its max line before the planned poll: that reading forces the
-        switch. Within the same limits as every urgent poll."""
-        if trigger != "proactive":
-            return
-        value = real_usage.get(current)
-        limits = self._window_limits(current, policy, thresholds, settings)
-        for key, limit, rate in (
-            ("five_hour", limits[0], self._line_info.get("burnRate5hPerMin")),
-            ("seven_day", limits[1], self._line_info.get("burnRate7dPerMin")),
-        ):
-            window = value.get(key) if isinstance(value, dict) else None
-            pct = window.get("pct") if isinstance(window, dict) else None
-            if isinstance(pct, (int, float)):
-                self._maybe_poll_urgently(
-                    current, entries.get(current), pct, limit, rate, now
-                )
-        self._save_burn_state(now)
 
     def _check_model_names(
         self, quarantined: set[str], usage: dict[str, dict | str | None]

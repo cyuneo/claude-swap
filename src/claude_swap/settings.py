@@ -87,8 +87,9 @@ class AutoSwitchSettings:
     spread_steps: str | None = None
     # Claude Code stops every open chat when the account under it changes, and
     # a turn that is running is cut off. A switch that can wait is held back
-    # while a chat is busy, until the account really is at its max line
-    # (busy_chats in process_detection.py; AutoSwitchEngine._must_go).
+    # while a chat is busy, until the account is at its max line or could pass
+    # it unseen (busy_chats in process_detection.py;
+    # AutoSwitchEngine._idle_terms_for).
     wait_for_idle: bool = True
     include_api_key_accounts: bool = False
     unhealthy_ticks: int = 3

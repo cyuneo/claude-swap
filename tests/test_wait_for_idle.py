@@ -11,6 +11,7 @@ from unittest.mock import patch
 
 import pytest
 
+from claude_swap import oauth
 from claude_swap.account_policy import set_account_policy
 from claude_swap.autoswitch import (
     SCHEDULE_WAIT_MAX_S,
@@ -26,7 +27,7 @@ from claude_swap.process_detection import busy_chats
 from claude_swap.settings import SETTING_SPECS, load_settings, set_setting
 from claude_swap.usage_store import UsageEntry
 from tests.test_account_policy import _of, _u, _window
-from tests.test_autoswitch import EngineHarness
+from tests.test_autoswitch import EngineHarness, _iso_at
 from tests.test_burn_line import H, M, _run_timeline, _switches
 from tests.test_burn_line import _u as _bu
 
@@ -137,7 +138,8 @@ class TestBetweenTheLines:
         assert h.tick_with_usage({"1": _u(60), "2": _u(5)}) is TickOutcome.NO_ACTION
         [wait] = _waits(h)
         assert wait.detail == (
-            "2 chats busy; switching anyway at 5h 90%, or sooner if 100% is in reach"
+            "2 chats busy; switching anyway at 5h 90%, or sooner if the next "
+            "reading may be past it"
         )
         info = {"busy": 2, "since": h.clock.now,
                 "forceAt": {"window": "5h", "pct": 90.0}, "forceAtTime": None}
@@ -261,6 +263,143 @@ class TestBetweenTheLines:
             _chats(h)
             assert h.engine.tick() is TickOutcome.SWITCHED
         assert {"1", "2"} in asked
+
+
+class TestNotCarriedPastTheMaxLine:
+    """The real engine, usage store and poll plans on a fake network: one chat
+    always busy, account 1 burning steadily."""
+
+    @pytest.fixture(autouse=True)
+    def _network(self, monkeypatch):
+        monkeypatch.setattr("claude_swap.switcher._FETCH_STAGGER_S", 0)
+        monkeypatch.setattr("random.random", lambda: 1.0)  # the longest gaps
+        monkeypatch.setattr("claude_swap.oauth.fetch_oauth_profile", lambda *a, **k: None)
+        monkeypatch.setattr(
+            "claude_swap.switcher.ClaudeAccountSwitcher._live_session_pids", lambda *a: []
+        )
+
+    def _leaves_at(self, h, rate: float, *, refused=(), hours: float = 2.0) -> float | None:
+        """The real usage of account 1 when it is left. ``refused``: from when
+        (minutes) the next read of account 1 gets a 429."""
+        _chats(h, "busy")
+        t0 = h.clock.now
+        pending = list(refused)
+
+        def pct():
+            return min(100.0, 20 + rate * (h.clock.now - t0) / M)
+
+        def fetch(num, *args, **kwargs):
+            if num == "1" and pending and h.clock.now - t0 >= pending[0] * M:
+                pending.pop(0)
+                return oauth.UsageOutcome(None, error="http-429", retry_after_s=0)
+            value = _bu(pct() if num == "1" else 0, t0 + 4 * H, 5, t0 + 160 * H)
+            return oauth.UsageOutcome(value)
+
+        with patch("claude_swap.oauth.try_fetch_usage_for_account", side_effect=fetch):
+            while h.clock.now - t0 < hours * H:
+                outcome = h.engine.tick()
+                if outcome is TickOutcome.SWITCHED:
+                    return pct()
+                h.clock.advance(h.engine._next_delay(outcome))
+        return None
+
+    @pytest.mark.parametrize("refused", [(), (10,), (6, 20), (14,)])
+    @pytest.mark.parametrize("rate", [1.0, 2.0, 3.0, 5.0])
+    def test_a_personal_limit(self, temp_home, rate, refused):
+        h = _harness(temp_home, threshold=98.0)
+        set_account_policy(h.switcher.backup_dir, "u1@example.com", "", max_5h=60.0)
+        left = self._leaves_at(h, rate, refused=refused)
+        # blind after a 429 it can jump the whole room between two readings,
+        # waiting or not: then it must have left at the first one past it
+        assert left <= 60.0 or not _waits(h)
+
+    @pytest.mark.parametrize("refused", [(), (10,), (6, 20), (1, 4)])
+    @pytest.mark.parametrize("rate", [1.0, 2.0, 3.0, 4.0, 5.0])
+    def test_a_spread_round_without_the_burn_rate_line(self, temp_home, rate, refused):
+        h = _spread(temp_home, spread_steps="50,70")
+        assert self._leaves_at(h, rate, refused=refused) <= 90.0 or not _waits(h)
+
+    @pytest.mark.parametrize("rate, refused", [
+        (3.0, ()), (3.0, (10,)),
+        (10.0, (3,)),  # a 429 before it has any rate
+        (1.7, (20, 31, 36)),  # readings too far apart for a new rate
+    ])
+    def test_an_optional_move_too(self, temp_home, rate, refused):
+        h = _harness(temp_home, burn_rate_line=False)
+        set_account_policy(h.switcher.backup_dir, "u1@example.com", "", reserve=True)
+        assert self._leaves_at(h, rate, refused=refused) <= 90.0
+        assert _waits(h)
+
+    def test_there_is_still_room_to_wait(self, temp_home):
+        h = _spread(temp_home)
+        left = self._leaves_at(h, 1.0)
+        assert 80.0 < left <= 90.0 and _waits(h)
+
+    def test_the_rate_holds_while_no_reading_comes(self, temp_home):
+        """Samples aging out of the rate's window are not a slower burn."""
+        h = _harness(temp_home)
+        t0 = h.clock.now
+        assert _burning(h, 45, 2.0, minutes=(0, 12, 15)) is TickOutcome.NO_ACTION
+        rate = h.engine._own_rates["five_hour"]
+        for minute in range(16, 34):
+            h.clock.now = t0 + minute * M
+            h.tick_with_entries({
+                "1": UsageEntry(last_good=_bu(45, t0 + 17 * M + 2 * H),
+                                fetched_at=t0 + 15 * M, age_s=0),
+                "2": UsageEntry(last_good=_bu(0, t0 + 4 * H), fetched_at=h.clock.now, age_s=0),
+            })
+        assert h.engine._burn_tracks[("1", "five_hour")].rate(h.clock.now) is None
+        assert h.engine._own_rates["five_hour"] == rate > 1.9
+
+    def test_the_burn_rate_line_leaves_some_too(self, temp_home):
+        h = _harness(temp_home)
+        self._leaves_at(h, 2.0)
+        assert _waits(h)
+
+    def _row(self, h, **over):
+        now = h.clock.now
+        return UsageEntry(**{
+            "last_good": _bu(60, now + 2 * H), "fetched_at": now, "age_s": 0, **over,
+        })
+
+    def test_no_rate_and_a_long_gap_goes(self, temp_home):
+        h = _spread(temp_home)
+        _chats(h, "busy")
+        other = UsageEntry(last_good=_bu(0, h.clock.now + H), fetched_at=h.clock.now, age_s=0)
+        h.tick_with_entries({"1": self._row(h), "2": other})
+        assert len(_waits(h)) == 1
+        h.clock.advance(60)
+        blocked = self._row(h, backoff_until=h.clock.now + H, last_error="http-429",
+                            last_429_at=h.clock.now, consecutive_failures=1)
+        assert h.tick_with_entries({"1": blocked, "2": other}) is TickOutcome.SWITCHED
+
+    def test_readings_handed_over_set_the_gap(self, temp_home):
+        """A hold (the status line, another machine): the next reading comes
+        after the longest gap between the last ones, not at the hold's end."""
+        h = _spread(temp_home)
+        _chats(h, "busy")
+        t0 = h.clock.now
+
+        def at(minute, pct):
+            h.clock.now = t0 + minute * M
+            return h.tick_with_entries({
+                "1": self._row(h, last_good=_bu(pct, t0 + 2 * H),
+                               held_until=h.clock.now + 900),
+                "2": UsageEntry(last_good=_bu(0, t0 + 4 * H), fetched_at=h.clock.now, age_s=0),
+            })
+
+        for minute in range(0, 20, 2):
+            assert at(minute, 44 + 2 * minute) is TickOutcome.NO_ACTION
+        assert len(_waits(h)) == 8  # from the first reading over 50
+        assert at(20, 84) is TickOutcome.SWITCHED  # 2 a minute for 3.5 more
+
+    def test_a_poll_brought_forward_counts_once(self, temp_home):
+        h = _harness(temp_home, burn_rate_line=False, strategy="consume-first")
+        row = self._row(h, next_poll_at=h.clock.now + 900, poll_interval_s=180.0)
+        for _ in range(2):
+            h.engine._bring_poll_forward("1", row, h.clock.now)
+        assert len(h.engine._burn_urgent_at) == 1
+        assert h.engine._urgent_poll_at("1", row, h.clock.now) == h.clock.now + 60
 
 
 class TestPersonalLimit:
@@ -410,6 +549,66 @@ class TestSchedule:
         _chats(h, "busy")
         assert h.tick_with_usage({"1": _u(91), "2": _u(5)}) is TickOutcome.SWITCHED
 
+    def _three_hours(self, h, usage_at) -> float | None:
+        """One tick a minute; minutes until the switch, None when none came."""
+        self._opens(h)
+        _chats(h, "busy")
+        for minute in range(180):
+            if h.tick_with_usage(usage_at(minute)) is TickOutcome.SWITCHED:
+                return minute
+            h.clock.advance(60)
+        return None
+
+    @pytest.mark.parametrize("strategy", ["best", "consume-first"])
+    def test_one_unreadable_tick_does_not_restart_it(self, temp_home, strategy):
+        h = _spread(temp_home, spread_steps="50,70", strategy=strategy)
+        left = self._three_hours(h, lambda m: {
+            "1": _u(40), "2": _u(5) if m % 25 != 24 else None})
+        assert left == 30
+        assert "waitingSchedule" not in h.state()
+
+    def test_one_tick_over_a_lowered_line_does_not_restart_it(self, temp_home):
+        h = _spread(temp_home, spread_steps="50,70")
+        left = self._three_hours(h, lambda m: {
+            "1": _u(52 if m % 25 == 24 else 40), "2": _u(5)})
+        assert left == 30
+        assert "proactive" not in {s.trigger for s in _switches(h)}
+
+    def test_over_a_lowered_line_all_the_time(self, temp_home):
+        h = _spread(temp_home, n=3, spread_steps="50,70")
+        start = h.clock.now
+        # (3 has more room, but 2 is the one whose window is open)
+        left = self._three_hours(h, lambda m: {"1": _u(52), "2": _u(20), "3": _u(5)})
+        assert left == 30 and h.active_number() == 2
+        info = _waits(h)[0].waiting_idle
+        assert info["forceAt"] == {"window": "5h", "pct": 90.0}
+        assert info["forceAtTime"] == start + SCHEDULE_WAIT_MAX_S
+        clock = time.strftime("%H:%M", time.localtime(start + SCHEDULE_WAIT_MAX_S))
+        assert _waits(h)[0].detail.endswith(f"; at {clock} at the latest")
+
+    def test_a_schedule_that_ended_starts_over(self, temp_home):
+        h = _spread(temp_home, spread_steps="50,70")
+        start = h.clock.now
+        # 2 is really at its limit for a while: nothing asks for a move
+        left = self._three_hours(h, lambda m: {
+            "1": _u(40), "2": _u(95 if 20 <= m < 25 else 5)})
+        assert left == 25 + 30
+        assert {w.waiting_idle["since"] for w in _waits(h)} == {start, start + 25 * M}
+
+    def test_a_pause_starts_it_over(self, temp_home):
+        from claude_swap.autoswitch import TickOutcome as T
+
+        h = _harness(temp_home)
+        self._opens(h)
+        _chats(h, "busy")
+        h.tick_with_usage(self.USAGE)
+        assert "waitingSchedule" in h.state()
+        set_setting(h.switcher.backup_dir, "autoswitch.pausedUntil", "forever")
+        h.clock.advance(40 * M)
+        assert h.tick_with_usage(self.USAGE) is T.NO_ACTION
+        assert _of(h, NoSwitchEvent)[-1].reason == "paused"
+        assert "waitingSchedule" not in h.state()
+
     def test_an_old_wait_is_not_picked_up(self, temp_home):
         h = _harness(temp_home)
         self._opens(h)
@@ -440,7 +639,8 @@ class TestSchedule:
         for junk in ([], {"account": "1"}, {"account": "1", "trigger": "schedule",
                                             "since": "x", "seen": None}):
             h.engine = h._make_engine()
-            h.engine._mutate_state(lambda s, j=junk: s.update(waitingIdle=j))
+            h.engine._mutate_state(
+                lambda s, j=junk: s.update(waitingIdle=j, waitingSchedule=j))
             h.tick_with_usage(self.USAGE)
             assert _waits(h)[-1].waiting_idle["since"] == h.clock.now
 
