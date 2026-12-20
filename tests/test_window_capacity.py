@@ -251,6 +251,44 @@ class TestFlagsAndRanking:
         assert not wc.pulls(tiny)
         assert not q(tiny, safe, NOW + 30 * H, NOW + 20 * H)
 
+    def test_expiring_lasts_to_the_last_weekly_point(self):
+        # 26 minutes before the 7d reset: 4 points left, then 2, then none
+        assert wc.at_risk(_cap(72, 2.5, 94, 26 / 60), None)
+        two = _cap(80, 2.5, 96, 26 / 60)
+        assert not wc.at_risk(two, True) and wc.expiring(two, None)
+        assert not wc.expiring(_cap(80, 2.5, 98, 26 / 60), True)
+        assert not wc.expiring(_cap(80, 2.5, 96, 60), None)  # plenty of time
+        # At risk with slack 1.0-1.5 does not drop out at the last 3 points,
+        # where the stored flag (``was``) has just turned False.
+        def c(remaining):
+            return wc.Capacity(**{
+                **two.__dict__, "remaining7": remaining,
+                "windows_left": 1.6, "windows_needed": 0.4,
+            })
+        assert wc.expiring(c(3.5), True) and wc.expiring(c(2.5), False)
+
+    def test_it_holds_to_the_last_weekly_point(self):
+        cap = _cap(50, 3, 96, 40 / 60)
+        act = wc.AccountCapacity(cap, False, False, 0.0, expiring=True)
+        assert wc.holds(act)
+        assert not wc.consume_first_qualifies(
+            _ac(_cap(10, 2, 40, 12), True), act, None, None
+        )
+        assert not wc.expiring(None, True)
+
+    def test_an_expiring_week_ends_the_open_window(self):
+        # The active's 5h window runs 3 more hours but its week ends in 1: a
+        # window ending in 2 hours is not sooner, and with too little room to
+        # be switched to it is still worth staying on.
+        week_ends = _ac(_cap(40, 3, 50, 1), True)
+        assert wc.expiry_ts(week_ends.capacity) == NOW + H
+        other = _ac(_cap(10, 2, 50, 20), True)
+        assert not wc.consume_first_qualifies(other, week_ends, None, None)
+        assert wc.consume_first_qualifies(week_ends, other, None, None)
+        late = _ac(_cap(80, 3, 90, 0.5), True)
+        assert wc.gain_now(late.capacity) < wc.MIN_GAIN_PCT and wc.holds(late)
+        assert not wc.consume_first_qualifies(other, late, None, None)
+
     def test_capacity_sort_key(self):  # P10
         risky = _ac(_cap(0, None, 8, 30))
         safe = _ac(_cap(0, None, 88, 20))

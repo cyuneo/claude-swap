@@ -26,6 +26,13 @@ things may lower it for one tick; neither may ever raise it:
   reading's age) the room to beat is what will be left by the next tick, and
   the no-return bar lifts: the at-limit escape, one tick before the wall.
 
+  An active account whose weekly quota is about to expire keeps its max line
+  (``EXPIRING_FLOOR_PCT`` is the floor instead): what it has left is lost at
+  the reset, so leaving early only wastes it. Readings come faster instead,
+  and it still leaves when at its rate it would be at 100% before a later
+  tick could get a switch through (no safety factor: the expected burn), or
+  when no reading came for ``EXPIRING_BLIND_S``.
+
   The margin grows at once but shrinks only after ``RELEASE_S`` of clearly
   smaller ones: a poll brought forward shortens the gap for one reading, and
   the line it raised would fall straight back.
@@ -58,6 +65,11 @@ SAFETY = 1.5
 # The burn-rate line never drops below this (unless the max line itself is
 # lower): past it the burn rate is noise or the reading gap is the real fix.
 FLOOR_PCT = 50.0
+# The floor for an active account whose weekly quota is about to expire.
+EXPIRING_FLOOR_PCT = 98.0
+# It is judged on its last reading plus its burn since; past this age that is
+# too much of a guess, and the ordinary burn-rate line applies again.
+EXPIRING_BLIND_S = 600.0
 # Below this rate (points/minute) the max line is kept unchanged.
 MIN_RATE_PER_MIN = 0.5
 # Samples older than this do not count toward the rate.
@@ -309,9 +321,9 @@ def latch(track: WindowTrack, margin: float, now: float) -> float:
     return track.margin
 
 
-def burn_line(max_line: float, margin: float) -> float:
+def burn_line(max_line: float, margin: float, floor: float = FLOOR_PCT) -> float:
     """The lowered line, never above ``max_line`` nor below the floor."""
-    floor = min(max_line, FLOOR_PCT)
+    floor = min(max_line, floor)
     return max(floor, min(max_line, max_line - margin))
 
 

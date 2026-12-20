@@ -420,18 +420,36 @@ def gain_now(c: Capacity) -> float:
 
 
 def expiry_ts(c: Capacity) -> float:
-    """When the open window's quota expires; inf with no open window or
-    one with too little room to matter."""
+    """When the open window's quota expires (at the 7d reset when that comes
+    before the window's own); inf with no open window or one with too little
+    room to matter."""
     if c.current_open and c.current_resets_at is not None and gain_now(c) >= MIN_GAIN_PCT:
-        return c.current_resets_at
+        return min(c.current_resets_at, c.resets_at7)
+    return math.inf
+
+
+def _stay_until(c: Capacity) -> float:
+    """``expiry_ts`` for an active account that holds: little room left does
+    not matter to it, staying costs no switch."""
+    if c.current_open and c.current_resets_at is not None:
+        return min(c.current_resets_at, c.resets_at7)
     return math.inf
 
 
 def at_risk(c: Capacity | None, was: bool | None) -> bool:
     """The at-risk flag with hysteresis (``was``: the flag so far)."""
-    if c is None or c.remaining7 < MIN_GAIN_PCT:
+    return c is not None and c.remaining7 >= MIN_GAIN_PCT and expiring(c, was)
+
+
+def expiring(c: Capacity | None, was: bool | None) -> bool:
+    """``at_risk`` down to the last weekly point. The flag drops below
+    MIN_GAIN_PCT (too little to switch TO the account for); the account in
+    use still has nothing to save by leaving early. Down there ``was`` is
+    False whatever came before, so the exit limit holds for everyone."""
+    if c is None or c.remaining7 <= 0:
         return False
-    return c.slack < (AT_RISK_EXIT_W if was else AT_RISK_ENTER_W)
+    staying = was or c.remaining7 < MIN_GAIN_PCT
+    return c.slack < (AT_RISK_EXIT_W if staying else AT_RISK_ENTER_W)
 
 
 # ---------------------------------------------------------------------------
@@ -446,6 +464,8 @@ class AccountCapacity:
     ratio_learned: bool
     ratio_samples5h: float
     default_ratio: float = DEFAULT_RATIO
+    # at_risk without its least remaining quota: see expiring()
+    expiring: bool = False
 
 
 def account_capacity(
@@ -483,6 +503,7 @@ def account_capacity(
         ratio_learned=ratio_learned(ratio_state),
         ratio_samples5h=ratio_state.sum5,
         default_ratio=prior,
+        expiring=expiring(cap, was_at_risk),
     )
 
 
@@ -560,11 +581,12 @@ def pulls(ac: AccountCapacity | None) -> bool:
 
 
 def holds(ac: AccountCapacity | None) -> bool:
-    """An at-risk active account with at least HOLD_MIN_ROOM5_PCT left in
-    its 5h window: no account that is not at risk pulls it away."""
+    """An at-risk active account (down to the last weekly point) with at
+    least HOLD_MIN_ROOM5_PCT left in its 5h window: no account that is not at
+    risk pulls it away."""
     return (
         ac is not None
-        and ac.at_risk
+        and (ac.at_risk or ac.expiring)
         and ac.capacity is not None
         and ac.capacity.room5 >= HOLD_MIN_ROOM5_PCT
     )
@@ -587,7 +609,7 @@ def consume_first_qualifies(
     if pulls(cand):
         if not act_holds:
             return True
-        ce, ae = expiry_ts(cand.capacity), expiry_ts(act.capacity)
+        ce, ae = expiry_ts(cand.capacity), _stay_until(act.capacity)
         if math.isinf(ce) and math.isinf(ae):
             return cand.capacity.resets_at7 < act.capacity.resets_at7 - RESET_MARGIN_S
         return ce < ae - EXPIRY_MARGIN_S

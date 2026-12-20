@@ -527,6 +527,8 @@ class PollEvent(AutoSwitchEvent):
             else:
                 why = f"spread step {pct_label(info.get('spreadStep') or 0)}%"
             switch_at += f", now {pct_label(eff)}% ({why})"
+        elif info and info.get("expiring"):
+            switch_at += ", weekly quota expiring: not left early"
         return f"{self.label or f'#{num}'}: {used} ({switch_at}){tail}"
 
 
@@ -1278,6 +1280,9 @@ class AutoSwitchEngine:
         # known when readings are too far apart for a new one, and the rate
         # in use (its own or carried over).
         self._own_rates: dict[str, float] = {}
+        # The active account while it is kept at its max line because its
+        # weekly quota expires (see _apply_dynamic_lines), else None.
+        self._kept_expiring: str | None = None
         self._used_rates: dict[str, float | None] = {}
         # The last poll brought forward: (account, its reading's time, when).
         self._poll_moved: tuple[str, float | None, float] | None = None
@@ -2092,6 +2097,7 @@ class AutoSwitchEngine:
         risk_flags: Mapping[str, bool],
         quarantined: set[str],
         *,
+        expiring: Mapping[str, bool] | None = None,
         learn: bool = True,
         now: float | None = None,
     ) -> dict[str, dict | str | None]:
@@ -2102,6 +2108,12 @@ class AutoSwitchEngine:
         Also records ``self._line_info`` (status, journal, events: numbers
         only) and ``self._burn_escape`` (the active account is projected to
         reach 100% before a newer reading: leaving may skip the cooldown).
+
+        ``expiring``: accounts whose weekly quota is about to expire. The
+        active one keeps its max line (burn_line.EXPIRING_FLOOR_PCT) and is
+        read more often instead, until the wall comes before a later tick
+        could get a switch through. Candidates carry the margin regardless:
+        this is about staying, not about coming back.
         """
         # This tick's collection time: no extra clock read per tick.
         now = self._collected_at if now is None else now
@@ -2148,11 +2160,21 @@ class AutoSwitchEngine:
         entry = entries.get(current) if hasattr(entries, "get") else None
         fetched_at = getattr(entry, "fetched_at", None)
         rates: dict[str, float | None] = {}
+        expiring = expiring or {}
+        keeps = bool(expiring.get(current))
+        age = max(0.0, now - (fetched_at if fetched_at is not None else now))
+        # What the active account's lines are lowered by, and the margin of
+        # the workload itself, which is what a candidate carries. They differ
+        # only while the active account's weekly quota is about to expire.
         margins: dict[str, float] = {}
+        work_margins: dict[str, float] = {}
         # The margins on the account's own rate only: what a manual hold
         # yields to. A rate carried from the account just left says nothing
         # yet about the one the user picked.
         own_margins: dict[str, float] = {}
+        if learn and (keeps or isinstance(usage.get(current), dict)):
+            # Outlives the weekly reset until the first reading after it.
+            self._kept_expiring = current if keeps else None
         five_line, seven_line = self._window_limits(current, policy, thresholds, settings)
         limits = {"five_hour": five_line, "seven_day": seven_line}
         # How long until a newer reading: the planned poll interval, or the
@@ -2198,42 +2220,68 @@ class AutoSwitchEngine:
                 new_reading = track.add(fetched_at, reading[0], reading[1])
             # Only readings since the account became active: on one used an
             # hour ago the idle time would read as a slow workload.
-            rate = own_rate = track.rate(now, carry_at)
+            rate = own_rate = track_rate = track.rate(now, carry_at)
             if rate is None and now - carry_at <= bl.CARRY_S:
                 rate = carried.get(key)
             rates[key] = rate
             self._used_rates[key] = rate
-            if own_rate is not None and (
+            if track_rate is not None and (
                 new_reading or own_rate > self._own_rates.get(key, 0.0)
             ):
                 # Between readings the samples only age out of the rate.
                 self._own_rates[key] = own_rate
+            if own_rate is None and keeps and self._own_rates.get(key):
+                # Measured here, aged out since (no reading after a 429): the
+                # last one measured beats assuming the burn stopped.
+                rate = own_rate = self._own_rates[key]
             # Own readings only: a carried rate may be over already, and hops
             # on it could chain with nothing to correct them.
+            ahead = bl.lead_seconds(age, settings.interval_seconds)
             if reading is not None and own_rate is not None:
-                ahead = bl.lead_seconds(
-                    now - (fetched_at if fetched_at is not None else now),
-                    settings.interval_seconds,
-                )
                 burn = rate * ahead / 60.0
                 room_then = min(room_then, 100.0 - reading[0] - burn)
                 last_chance = last_chance or reading[0] + burn * bl.SAFETY >= 100.0
+            # An expiring account at 100% before a later tick's switch lands.
+            # A carried rate counts: it lowers any other account's line too.
+            wall_next = (
+                keeps and reading is not None and bool(rate)
+                and reading[0] + rate * ahead / 60.0 >= 100.0
+            )
             if not settings.burn_rate_line or reading is None:
-                margins[key] = 0.0
+                margins[key] = work_margins[key] = 0.0
                 continue
             raw = bl.raw_margin(rate, lead)
             latched = bl.latch(track, raw, now) if learn else max(raw, track.margin)
-            line = bl.burn_line(limits[key], latched)
+            line = work_line = bl.burn_line(limits[key], latched)
+            work_margins[key] = limits[key] - work_line
+            if keeps and not wall_next and age <= bl.EXPIRING_BLIND_S:
+                line = bl.burn_line(limits[key], latched, bl.EXPIRING_FLOOR_PCT)
+            elif wall_next:
+                # Down to the reading, below the floor too: overdue for longer
+                # than its planned gap, the margin alone may fall short of it.
+                line = min(work_line, reading[0])
             margins[key] = limits[key] - line
             if own_rate is not None:
                 own_margins[key] = margins[key]
-            if reading[0] < 100.0 and reading[0] + raw >= 100.0:
+            # Staying on purpose (expiring, below its line) is no escape.
+            staying = keeps and reading[0] < line
+            if reading[0] < 100.0 and not staying and (
+                wall_next or reading[0] + raw >= 100.0
+            ):
                 self._burn_escape = True
                 self._own_burn_escape = (
                     self._own_burn_escape or own_rate is not None
                 )
-            if learn and key == "five_hour":
-                self._maybe_poll_urgently(current, entry, reading[0], line, rate, now)
+            if learn and staying and reading[0] >= work_line:
+                # Any other account would leave now; this one is read again
+                # as soon as the limits allow.
+                self._bring_poll_forward(current, entry, now)
+            elif learn and key == "five_hour":
+                # Against the line any other account would have, also while
+                # this one stays: that is when its readings start to matter.
+                self._maybe_poll_urgently(
+                    current, entry, reading[0], min(line, work_line), rate, now
+                )
 
         # Spread: the round over every eligible account's 5h usage.
         steps: tuple[float, ...] = ()
@@ -2270,7 +2318,7 @@ class AutoSwitchEngine:
                 # left once its 5h is at the step (spread_round keeps that
                 # hysteresis away): every other window, per-model ones too,
                 # with the weekly burn and the hysteresis still to spare.
-                add7 = margins.get("seven_day", 0.0)
+                add7 = work_margins.get("seven_day", 0.0)
                 room_needed = add7 + settings.hysteresis_pct
                 week = window(usage.get(n), "seven_day")
                 if week is not None and seven - week[0] < room_needed:
@@ -2299,7 +2347,7 @@ class AutoSwitchEngine:
             step = bl.spread_round(steps, max_line, pcts, settings.hysteresis_pct)
             if step < max_line:
                 for n in usage:
-                    if risk_flags.get(n):
+                    if risk_flags.get(n) or (n == current and keeps):
                         continue  # 快过期的照样用满
                     five, _ = self._window_limits(n, policy, thresholds, settings)
                     if five > step:
@@ -2340,6 +2388,8 @@ class AutoSwitchEngine:
             "leadS": round(lead),
             "spreadStep": step,
             "spreadSteps": list(steps),
+            # Its weekly quota is about to expire: kept at its max line.
+            "expiring": keeps and settings.burn_rate_line,
         }
 
         def raised(value: dict, add5: float, add7: float) -> dict:
@@ -2367,8 +2417,9 @@ class AutoSwitchEngine:
             # is judged by what it would burn too, so an account just left is
             # not pulled straight back and left again (each move rebuilds the
             # prompt cache everywhere).
-            add5 = max(spread_margin.get(n, 0.0), burn5)
-            add7 = margins.get("seven_day", 0.0)
+            own_lines = margins if n == current else work_margins
+            add5 = max(spread_margin.get(n, 0.0), own_lines.get("five_hour", 0.0))
+            add7 = own_lines.get("seven_day", 0.0)
             if n != current and settings.burn_rate_line:
                 # And by the line it would have one tick after the switch:
                 # a target picked under a 69% line must not sit over the 53%
@@ -2378,7 +2429,7 @@ class AutoSwitchEngine:
                     ("five_hour", "seven_day"),
                     self._window_limits(n, policy, thresholds, settings),
                 ):
-                    if not margins.get(key):
+                    if not work_margins.get(key):
                         continue  # no reading, slow use, or the line is off
                     own = limit - bl.burn_line(
                         limit, bl.raw_margin(rates.get(key), lead_n)
@@ -2421,6 +2472,28 @@ class AutoSwitchEngine:
         if learn:
             self._save_burn_state(now)
         return projected
+
+    def _kept_at_wall(
+        self, current: str, entry: object, held: dict, settings: AutoSwitchSettings
+    ) -> bool:
+        """Its week has reset, no reading came since, and the 5h window that
+        did not reset would be at 100% before a later tick's switch lands: the
+        account was kept late for that week, so nothing else left it in time.
+        On its own measured rate; past ``EXPIRING_BLIND_S`` with the safety
+        factor. Never for an account that was not kept."""
+        if self._kept_expiring != current or not settings.burn_rate_line:
+            return False
+        w = held.get("five_hour")
+        pct = w.get("pct") if isinstance(w, dict) else None
+        rate = self._own_rates.get("five_hour")
+        at = getattr(entry, "fetched_at", None)
+        if not isinstance(pct, (int, float)) or not rate or at is None:
+            return False
+        if not settings.manual_hold_respects_line and self._manual_hold_until(current):
+            return False
+        age = max(0.0, self._collected_at - at)
+        burn = rate * bl.lead_seconds(age, settings.interval_seconds) / 60.0
+        return pct + burn * (bl.SAFETY if age > bl.EXPIRING_BLIND_S else 1.0) >= 100.0
 
     def _maybe_poll_urgently(
         self,
@@ -2703,6 +2776,9 @@ class AutoSwitchEngine:
         capacity_rule = (
             settings.strategy == "consume-first" and settings.window_capacity
         )
+        expiring = (
+            {num: ac.expiring for num, ac in cap_map.items()} if capacity_rule else {}
+        )
         # ``active_status``: the active account's policy entry, whatever it
         # sets (reserve, schedule and priority read it). ``active_policy``:
         # only when that entry is a personal limit — its own max5h/max7d, or
@@ -2717,7 +2793,7 @@ class AutoSwitchEngine:
         real_headroom = headroom
         projected = self._apply_dynamic_lines(
             current, entries, usage, policy, thresholds, settings,
-            risk_flags, quarantined,
+            risk_flags, quarantined, expiring=expiring,
         )
         active_status: AccountPolicyStatus | None = None
         active_policy: AccountPolicyStatus | None = None
@@ -2933,7 +3009,10 @@ class AutoSwitchEngine:
                     if held is not None
                     else None
                 )
-                if held is not None and not (
+                at_wall = held is not None and self._kept_at_wall(
+                    current, entry, held, settings
+                )
+                if held is not None and not at_wall and not (
                     held_binding is not None and held_binding.over
                 ):
                     # A window reset since the last reading and the poll
@@ -2949,6 +3028,9 @@ class AutoSwitchEngine:
                         )
                     )
                     return TickOutcome.NO_ACTION
+                if at_wall:
+                    # Known to burn, not just unreadable: no ticks to count.
+                    self._unhealthy_ticks = settings.unhealthy_ticks
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(
@@ -3266,7 +3348,8 @@ class AutoSwitchEngine:
             if not escaping:
                 usage = self._apply_dynamic_lines(
                     current, entries, usage, policy, thresholds, settings,
-                    risk_flags, quarantined, learn=False, now=decided_now,
+                    risk_flags, quarantined, expiring=expiring,
+                    learn=False, now=decided_now,
                 )
             headroom = _headroom_by_account(usage, self._models)
             active_headroom = headroom.get(current)
