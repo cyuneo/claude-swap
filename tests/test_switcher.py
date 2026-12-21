@@ -7843,6 +7843,36 @@ class TestProvenanceGuard:
         assert result["switched"] is True
         assert creds_store[("1", "test@example.com")] == live
 
+    @pytest.mark.parametrize("target", ["1", "2"])
+    def test_a_damaged_target_backup_is_never_activated(
+        self, temp_home, mock_claude_config, sample_sequence_data, target,
+    ):
+        """Switching to slot 2 is refused; to the active slot 1, whose live
+        login is good, nothing is lost and nothing raises a raw error."""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        email = {"1": "test@example.com", "2": "account2@example.com"}[target]
+        creds_store[(target, email)] = "[]"
+        live = self._oauth("sk-1n", "rt-1n", 2_000)
+        live_state = {"creds": live}
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, live_state,
+        )
+        try:
+            with patch.object(switcher, "list_accounts"), patch(
+                "claude_swap.oauth.fetch_oauth_profile", return_value=None,
+            ):
+                if target == "2":
+                    with pytest.raises(SwitchError, match="damaged"):
+                        switcher.switch_to("2", json_output=True)
+                else:
+                    switcher.switch_to("1", json_output=True)
+        finally:
+            for p in patches:
+                p.stop()
+        assert live_state["creds"] == live
+
     def test_the_lookup_overrules_the_ids_before_a_slot_is_written(
         self, temp_home, mock_claude_config, sample_sequence_data,
     ):

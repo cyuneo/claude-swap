@@ -2763,7 +2763,7 @@ class ClaudeAccountSwitcher:
         # default file may be a leftover nobody uses, and would stop this
         # account's refresh for good.
         if (self.backup_dir / "sessions").resolve() in (
-            get_credentials_path().resolve().parents
+            get_credentials_path().parent.resolve().parents
         ):
             default = get_default_claude_config_home() / ".credentials.json"
             try:
@@ -7269,7 +7269,7 @@ class ClaudeAccountSwitcher:
             return True
         if not live:
             return True
-        backup = self._read_account_credentials(slot, email)
+        backup = self._read_comparable_backup(slot, email)
         if not backup:
             return False
         return live == backup or (
@@ -7880,6 +7880,14 @@ class ClaudeAccountSwitcher:
             account_num, email
         )
         if creds:
+            try:
+                oauth.extract_oauth_data(creds)
+            except AttributeError:
+                # JSON, but not an object: activating it signs the user out.
+                raise SwitchError(
+                    f"Account-{account_num}'s stored credential is damaged. "
+                    f"Re-add with: cswap --add-account --slot {account_num}"
+                ) from None
             return creds
         if unreadable:
             # The backup may exist but the Keychain cannot be read right now
