@@ -307,3 +307,34 @@ class TestUrgentPollUnderAHold:
             h.engine._maybe_poll_urgently("1", entry, 70, 80, 5.0, t0)
         next_poll = h.switcher._usage_store.entries(ident)["1"].next_poll_at
         assert (next_poll < t0 + 600) is brought
+
+
+class TestSetupTokenHold:
+    """A setup-token's usage cannot be polled. The user's own switch to one
+    holds it; without that hold the unreadable usage still fails over."""
+
+    def _ticks(self, h, n):
+        from claude_swap.usage_store import UsageEntry
+        out = []
+        for _ in range(n):
+            out.append(h.tick_with_entries({
+                "1": UsageEntry(setup_token=True),
+                "2": UsageEntry(
+                    last_good=_u(10), fetched_at=h.clock.now, age_s=0.0,
+                ),
+            }))
+            h.clock.advance(60)
+        return out
+
+    def test_switched_to_by_hand_it_stays_for_the_hold(self, temp_home):
+        h = _harness(temp_home)
+        _manual(h, 2, 1)
+        assert self._ticks(h, 5) == [TickOutcome.NO_ACTION] * 5
+        assert not _of(h, SwitchEvent)
+        assert len(_held(h)) == 5
+
+    def test_after_the_hold_it_fails_over(self, temp_home):
+        h = _harness(temp_home)
+        _manual(h, 2, 1, ago=3 * 3600)
+        assert self._ticks(h, 3)[-1] is TickOutcome.SWITCHED
+        assert [e.trigger for e in _of(h, SwitchEvent)] == ["failover"]

@@ -42,6 +42,7 @@ from claude_swap.settings import (
     pause_active,
     set_setting,
     settings_path,
+    unset_setting,
 )
 from tests.test_account_policy import _of, _u
 from tests.test_autoswitch import EngineHarness
@@ -386,6 +387,27 @@ class TestEnginePause:
         assert h.tick_with_usage({"1": _u(10), "2": _u(100), "3": _u(0)}) \
             is TickOutcome.NO_ACTION
         assert _of(h, NoSwitchEvent)[-1].reason == "paused"
+
+    def test_at_limit_unknown_usage_is_no_limit(self, h):
+        """Unreadable usage never counts toward failover under a pause, not
+        even one that still switches at the limit."""
+        root = h.switcher.backup_dir
+        set_setting(root, "autoswitch.pauseAtLimit", "true")
+        set_setting(root, "autoswitch.pausedUntil", "forever")
+        for _ in range(5):
+            assert h.tick_with_usage({"1": _u(10), "2": None, "3": _u(0)}) \
+                is TickOutcome.NO_ACTION
+            h.clock.advance(60)
+        assert not _of(h, SwitchEvent)
+        assert {e.reason for e in _of(h, NoSwitchEvent)} == {"paused"}
+        # resumed: the count starts, and the failover comes
+        unset_setting(root, "autoswitch.pausedUntil")
+        outcomes = []
+        for _ in range(3):
+            outcomes.append(h.tick_with_usage({"1": _u(10), "2": None, "3": _u(0)}))
+            h.clock.advance(60)
+        assert outcomes[-1] is TickOutcome.SWITCHED
+        assert [e.trigger for e in _of(h, SwitchEvent)] == ["failover"]
 
     def test_resume_reaches_the_next_tick(self, h):
         root = h.switcher.backup_dir

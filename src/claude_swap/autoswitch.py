@@ -2489,6 +2489,37 @@ class AutoSwitchEngine:
             self._save_burn_state(now)
         return projected
 
+    def _stays_unread(
+        self, current: str, entry: object, settings: AutoSwitchSettings
+    ) -> bool:
+        """Unreadable usage is no limit reached: under a pause of any kind
+        it moves nothing (``--at-limit`` promises a move at the limit only),
+        and a setup-token, whose usage nothing can poll, stays through the
+        hold after the user's own switch to it. Says so and returns True;
+        False when the failover count goes on. Not when the account is known
+        to be at the wall (``_kept_at_wall`` filled the count)."""
+        if self._unhealthy_ticks >= settings.unhealthy_ticks:
+            return False
+        if self._paused_until is not None:
+            self._unhealthy_ticks = 0
+            self._emit(
+                NoSwitchEvent(
+                    reason="paused",
+                    detail=(
+                        _pause_detail(self._paused_until)
+                        + "; usage unknown, which is no limit"
+                    ),
+                )
+            )
+            return True
+        if getattr(entry, "setup_token", False) and self._manual_hold_until(
+            current
+        ):
+            self._unhealthy_ticks = 0
+            self._emit_manual_hold(current)
+            return True
+        return False
+
     def _kept_at_wall(
         self, current: str, entry: object, held: dict, settings: AutoSwitchSettings
     ) -> bool:
@@ -3062,6 +3093,8 @@ class AutoSwitchEngine:
                 if at_wall:
                     # Known to burn, not just unreadable: no ticks to count.
                     self._unhealthy_ticks = settings.unhealthy_ticks
+            if self._stays_unread(current, entries.get(current), settings):
+                return TickOutcome.NO_ACTION
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
                 self._emit(
