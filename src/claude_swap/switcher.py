@@ -3656,6 +3656,72 @@ class ClaudeAccountSwitcher:
             + split["remedy"]
         )
 
+    @staticmethod
+    def _login_account_ids(credentials: str) -> tuple[str, str] | None:
+        """``(accountUuid, organizationUuid)`` a login carries inside
+        ``claudeAiOauth``, or None when it carries no account uuid.
+
+        Claude Code writes both at sign-in (upstream read this in 2.1.329 to
+        2.1.333) and a refresh keeps them, so they say whose login this is
+        without the network, also once the access token has expired. Older
+        logins and setup-tokens have neither. The organization is ``""``
+        when only the account is recorded.
+        """
+        try:
+            login = oauth.extract_oauth_data(credentials)
+        except AttributeError:  # JSON, but not an object
+            return None
+        account = login.get("accountUuid") if login else None
+        if not isinstance(account, str) or not account.strip():
+            return None
+        org = login.get("organizationUuid")
+        return account.strip(), org.strip() if isinstance(org, str) else ""
+
+    @staticmethod
+    def _login_ids_fit_slot(
+        account: dict, account_uuid: str, organization_uuid: str
+    ) -> bool | None:
+        """Whether a login carrying these ids (:meth:`_login_account_ids`)
+        is this slot's account.
+
+        True when the slot's recorded uuid is the login's and the
+        organizations agree, or one side records none. False when the uuid
+        differs, or is the same under another organization: one person's
+        accounts in two organizations share a uuid. None when the slot
+        records no uuid, which neither confirms it nor rules it out.
+        """
+        own_uuid = (account.get("uuid") or "").strip()
+        if not own_uuid:
+            return None
+        if own_uuid != account_uuid:
+            return False
+        own_org = account.get("organizationUuid", "") or ""
+        return (
+            not organization_uuid or not own_org or organization_uuid == own_org
+        )
+
+    @classmethod
+    def _slot_for_login_ids(
+        cls, data: dict, account_uuid: str, organization_uuid: str
+    ) -> str | None:
+        """The one slot a login carrying these ids belongs to, else None.
+
+        When the uuid fits several slots, only a slot that records the
+        login's own organization is named.
+        """
+        accounts = data.get("accounts", {})
+        fits = [
+            num for num, account in accounts.items()
+            if cls._login_ids_fit_slot(account, account_uuid, organization_uuid)
+        ]
+        if len(fits) > 1:
+            fits = [
+                num for num in fits
+                if organization_uuid
+                and accounts[num].get("organizationUuid") == organization_uuid
+            ]
+        return fits[0] if len(fits) == 1 else None
+
     def _account_exists(self, email: str, organization_uuid: str) -> bool:
         """Check if account exists by (email, organizationUuid) composite key."""
         data = self._get_sequence_data()
@@ -7165,9 +7231,10 @@ class ClaudeAccountSwitcher:
         The switch-time backup copies live credential bytes into the slot named
         by ``~/.claude.json`` — two files with independent writers. When they
         agree (bytes or refresh-token lineage match the slot's stored backup)
-        no network is needed. When they diverge, only the API can say whose
-        token the live bytes are (the credential blob carries no identity), and
-        "no network while locks are held" forces that call to happen here.
+        no network is needed. When they diverge, the API is the authority on
+        whose token the live bytes are (the account ids a login may carry are
+        only the classifier's fallback), and "no network while locks are held"
+        forces that call to happen here.
 
         Returns ``{"live": str|None, "resolved": dict|None}``. ``resolved`` is
         only trustworthy while the live bytes haven't moved — the under-lock
@@ -7225,17 +7292,23 @@ class ClaudeAccountSwitcher:
           rotated), or the slot's own setup-token with different composed
           shared fields; back up normally.
         - ``"own-rotated"``    — full rotation, but the profile endpoint
-          resolved the live token to this slot's identity; back up normally
-          (the live→backup re-sync that keeps slots alive across Claude
-          Code's routine refresh-token rotations).
-        - ``"foreign"``        — uuid-positively resolved to *another* managed
-          slot (``foreign_slot``) holding a different lineage; backing it up
-          here would destroy this slot's only refresh token (issue #117's
-          poisoning). Preserved in a safety copy, never written into any
-          slot: identity proves ownership, not generation freshness.
-        - ``"foreign-synced"`` — resolved to another managed slot whose
-          stored backup already holds this exact lineage; nothing needs
-          preserving, nothing may be written.
+          resolved the live token to this slot's identity, or it gave no
+          answer and the account ids the login carries are this slot's
+          (:meth:`_verdict_without_lookup`); back up normally (the
+          live→backup re-sync that keeps slots alive across Claude Code's
+          routine refresh-token rotations).
+        - ``"foreign"``        — uuid-positively *another* managed slot's
+          (``foreign_slot``), which holds a different lineage: resolved by
+          the profile endpoint, or named by the login's own account ids when
+          the endpoint gave no answer. Backing it up here would destroy this
+          slot's only refresh token (issue #117's poisoning). Preserved in a
+          safety copy, never written into any slot: identity proves
+          ownership, not generation freshness.
+        - ``"foreign-synced"`` — another slot's stored backup already holds
+          this exact lineage: either that slot was identified as the owner,
+          or no owner could be and the backups were compared instead
+          (:meth:`_refine_unresolved`). Nothing needs preserving, nothing
+          may be written.
         - ``"wiped"``          — an OAuth blob whose token fields are all
           empty: Claude Code's ``invalid_grant`` reaction empties
           ``accessToken``/``refreshToken`` in place, keeping the wrapper and
@@ -7244,10 +7317,25 @@ class ClaudeAccountSwitcher:
           ``"unresolved"`` and the fail-open backup copied the empty tokens
           over the slot's only surviving refresh token. Never written into
           any slot; nothing worth preserving either.
+        - ``"oauth-absent"``   — the live store carries no ``claudeAiOauth``
+          section at all while the slot's backup does: an API key in the
+          live position, or a credentials item left holding only
+          ``mcpOAuth`` after one. The same loss as ``"wiped"`` one step
+          earlier. Never written into any slot.
+        - ``"api-key-mismatch"`` — the outgoing slot is an API-key slot, the
+          live bytes are not a key, and the verdict would have copied them
+          into it (``"own-family"``, ``"own-rotated"``, ``"unresolved"``).
+          Claude Code keeps MCP sign-ins in the OAuth credentials item while
+          a key is active, and a login can survive the best-effort clear, so
+          the live read is then that item rather than the key. Never written
+          into the slot; a login among them is preserved in a safety copy.
+          Verdicts that already leave the slot untouched stand.
         - ``"alien"``          — a *structurally complete* identity (uuid +
           email + organization) that matches no managed slot (unmanaged
           login, recycled email wearing a managed address, or an email+org
-          match without uuid confirmation). Preserved in a safety copy.
+          match without uuid confirmation). Also, when the endpoint gave no
+          answer, a login whose own account ids rule this slot out and name
+          no other. Preserved in a safety copy.
         - ``"known-foreign"``  — the switch-time oracle failed, but a
           collect-pass probe in this process already condemned this exact
           lineage (a cached definitive verdict, revalidated against the
@@ -7268,11 +7356,36 @@ class ClaudeAccountSwitcher:
           or was only *partially* established: a response missing email or
           organization matching nothing is indistinguishable from schema
           drift, and preserve-and-skip on drift would silently recreate the
-          fail-closed behavior this design forbids. The caller falls back to
+          fail-closed behavior this design forbids. Returned only when no
+          other slot's stored backup holds the lineage either, and the login
+          carries no account ids that say otherwise. The caller falls back to
           the exact pre-fix backup: the identity oracle is advisory, and
           endpoint state must never change switch behavior beyond skipping
           the extra safety.
         """
+        kind, foreign_slot = self._attribute_live_credential(
+            current_account, current_email, original_creds, provenance, data,
+        )
+        if (
+            kind in ("own-family", "own-rotated", "unresolved")
+            and data.get("accounts", {}).get(current_account, {}).get("kind")
+            == "api_key"
+            and not looks_like_api_key(original_creds)
+        ):
+            return ("api-key-mismatch", None)
+        return (kind, foreign_slot)
+
+    def _attribute_live_credential(
+        self,
+        current_account: str,
+        current_email: str,
+        original_creds: str,
+        provenance: dict,
+        data: dict,
+    ) -> tuple[str, str | None]:
+        """The ownership half of :meth:`_classify_outgoing_credential`: whose
+        bytes the live credential holds, before the outgoing slot's kind has
+        its say."""
         backup = self._read_account_credentials(current_account, current_email)
         if backup and backup == original_creds:
             return ("own-bytes", None)
@@ -7303,17 +7416,23 @@ class ClaudeAccountSwitcher:
             live_oauth.get("accessToken") or live_oauth.get("refreshToken")
         ):
             return ("wiped", None)
+        if live_oauth is None and (
+            oauth.extract_oauth_data(backup)
+            if backup
+            else data.get("accounts", {}).get(current_account, {}).get("kind")
+            != "api_key"
+            and self._read_account_credentials_ex(
+                current_account, current_email
+            )[1]
+        ):
+            # Only the asymmetry: no login on the live side, a refresh token
+            # to lose on the slot's (or a stored one that cannot be read now).
+            return ("oauth-absent", None)
         resolved = provenance.get("resolved")
         if resolved is None or provenance.get("live") != original_creds:
-            if self._probe_verdicts.get(
-                self._lineage_key(
-                    current_account, current_email,
-                    oauth.credential_fingerprint(original_creds) or "",
-                )
-            ) is False:
-                return ("known-foreign", None)
-            return self._refine_unresolved(
-                current_account, current_email, backup, live_at, data
+            return self._verdict_without_lookup(
+                current_account, current_email, original_creds, backup,
+                live_at, data,
             )
         r_email = resolved.get("email") or ""
         r_org = resolved.get("organizationUuid") or ""
@@ -7360,8 +7479,9 @@ class ClaudeAccountSwitcher:
             # any other oracle degradation, not preserve-and-skip.
             if r_email and resolved.get("organizationUuid") is not None:
                 return ("alien", None)
-            return self._refine_unresolved(
-                current_account, current_email, backup, live_at, data
+            return self._verdict_without_lookup(
+                current_account, current_email, original_creds, backup,
+                live_at, data,
             )
         # A cross-slot attribution must be uuid-positive: an email+org match
         # against a slot with no recorded uuid (add-token placeholder) is not
@@ -7371,20 +7491,83 @@ class ClaudeAccountSwitcher:
         ).strip()
         if not r_uuid or stored_uuid != r_uuid:
             return ("alien", None)
-        foreign_email = data.get("accounts", {}).get(slot, {}).get("email", "")
-        foreign_backup = self._read_account_credentials(slot, foreign_email)
-        if foreign_backup and (
-            foreign_backup == original_creds
-            or oauth.credential_fingerprint(foreign_backup)
+        return self._foreign_verdict(slot, original_creds, data)
+
+    def _foreign_verdict(
+        self, slot: str, original_creds: str, data: dict
+    ) -> tuple[str, str | None]:
+        """``"foreign-synced"`` when ``slot``, the owner of the live
+        credential, already stores this lineage, else ``"foreign"``."""
+        email = data.get("accounts", {}).get(slot, {}).get("email", "")
+        backup = self._read_account_credentials(slot, email)
+        if backup and (
+            backup == original_creds
+            or oauth.credential_fingerprint(backup)
             == oauth.credential_fingerprint(original_creds)
         ):
             return ("foreign-synced", slot)
         return ("foreign", slot)
 
+    def _verdict_without_lookup(
+        self,
+        current_account: str,
+        current_email: str,
+        original_creds: str,
+        backup: str | None,
+        live_at: str | None,
+        data: dict,
+    ) -> tuple[str, str | None]:
+        """The verdict when the identity lookup named no owner for these
+        bytes: it failed, answered too partially, or the live store changed
+        after it ran.
+
+        The account ids the login itself carries (:meth:`_login_account_ids`)
+        are asked first. They are stored with the tokens, so they still
+        answer once the access token has expired, which is when the lookup
+        cannot (a 401) and the usual state after the command line sat idle:
+
+        - another slot's ids: ``"foreign"`` or ``"foreign-synced"``, as when
+          the lookup names that slot;
+        - this slot's ids: ``"own-rotated"``, unless the login has no refresh
+          token (``live_at``), which must not replace one that does;
+        - ids that rule this slot out and name no other, while no slot
+          stores the login: ``"alien"``.
+
+        A lineage that a collect pass in this process already found not to
+        be this slot's stays ``"known-foreign"``, unless the ids name its
+        owner. Everything else gets :meth:`_refine_unresolved`.
+        """
+        ids = self._login_account_ids(original_creds)
+        owner = self._slot_for_login_ids(data, *ids) if ids else None
+        if owner is not None and owner != current_account:
+            return self._foreign_verdict(owner, original_creds, data)
+        if self._probe_verdicts.get(
+            self._lineage_key(
+                current_account, current_email,
+                oauth.credential_fingerprint(original_creds) or "",
+            )
+        ) is False:
+            return ("known-foreign", None)
+        if owner is not None and not live_at:
+            return ("own-rotated", None)
+        kind, slot = self._refine_unresolved(
+            current_account, current_email, original_creds, backup, live_at,
+            data,
+        )
+        own = data.get("accounts", {}).get(current_account, {})
+        if (
+            kind == "unresolved"
+            and ids
+            and self._login_ids_fit_slot(own, *ids) is False
+        ):
+            return ("alien", None)
+        return (kind, slot)
+
     def _refine_unresolved(
         self,
         current_account: str,
         current_email: str,
+        original_creds: str,
         backup: str | None,
         live_at: str | None,
         data: dict,
@@ -7392,26 +7575,46 @@ class ClaudeAccountSwitcher:
         """Offline evidence that still rules out the fail-open backup.
 
         The fail-open exists for the outgoing slot's own refresh-token
-        rotation, so a live credential *with* a refresh token keeps it
-        unchanged. One without (a setup-token: ``live_at`` is its access
-        token's fingerprint) never rotates, so it cannot be this slot's
-        rotation: either another slot's stored backup already holds it
-        ("foreign-synced": nothing to preserve, nothing written), or it
-        differs from this slot's stored login and is preserved instead of
-        written ("unattributed"). Writing it used to replace a real login's
-        only refresh token with the setup-token. A stored login that could
-        not be *read* (an ``.enc`` that raised, a locked Keychain) is not an
-        absent one: the fail-open would put the setup-token over it, so it
-        is preserved too.
+        rotation. A credential another slot's stored backup already holds is
+        not that ("foreign-synced": nothing to preserve, nothing written).
+        ``~/.claude.json`` can name one slot while the live store holds
+        another's login: at startup Claude Code can rewrite ``oauthAccount``
+        from the token that process holds. Writing the login into the named
+        slot would replace that slot's own login with a second copy of one
+        already stored. Reached only after the outgoing slot's own backup was
+        compared and differs, so a match here is on another slot alone. It
+        says where the login is stored, not whose it is, so it is consulted
+        only when nothing named the owner. A backup that is absent or cannot
+        be read is no match.
+
+        A login *with* a refresh token that no other slot holds keeps the
+        fail-open. One without (a setup-token: ``live_at`` is its access
+        token's fingerprint, and what is compared, since composed shared
+        fields change its bytes) never rotates, so it cannot be this slot's
+        rotation: when it differs from this slot's stored login it is
+        preserved instead of written ("unattributed"). Writing it used to
+        replace a real login's only refresh token with the setup-token. A
+        stored login that could not be *read* (an ``.enc`` that raised, a
+        locked Keychain) is not an absent one: the fail-open would put the
+        setup-token over it, so it is preserved too.
         """
-        if not live_at:
-            return ("unresolved", None)
+        if live_at:
+            lineage, live_lineage = oauth.access_token_fingerprint, live_at
+        else:
+            lineage = oauth.credential_fingerprint
+            live_lineage = lineage(original_creds)
         for num, acct in data.get("accounts", {}).items():
             if num == current_account:
                 continue
             other = self._read_account_credentials(num, acct.get("email", ""))
-            if other and oauth.access_token_fingerprint(other) == live_at:
+            try:
+                held = bool(other) and lineage(other) == live_lineage
+            except AttributeError:  # JSON, but not an object: not a login
+                held = False
+            if held:
                 return ("foreign-synced", num)
+        if not live_at:
+            return ("unresolved", None)
         if backup:
             return ("unattributed", None)
         value, unreadable = self._read_account_credentials_ex(
@@ -7473,6 +7676,62 @@ class ClaudeAccountSwitcher:
             creds_mtime or "unknown",
         )
         return entry_id
+
+    def _rescue_foreign_successor(
+        self, foreign_slot: str, data: dict, original_creds: str
+    ) -> bool:
+        """Advance the owning slot's backup when the displaced live credential
+        is its newer generation. Returns whether the backup was written.
+
+        The ``"foreign"`` verdict is uuid-positive ownership by
+        ``foreign_slot``, and that slot's stored lineage differs (otherwise it
+        would be ``"foreign-synced"``). Ownership alone never licenses a
+        write — the live bytes could be an older generation, or another
+        machine's (#117). The generation ordering used elsewhere
+        (``expiresAt`` moves forward on every refresh and every login)
+        supplies the missing half: when the live access token was issued
+        after the stored one, the stored refresh token is the consumed
+        predecessor, and keeping it strands the slot (``invalid_grant`` on its
+        next refresh) while its only valid successor sits in the safety copy.
+        That is the shape a rotation under a stale ``~/.claude.json`` label
+        produces (#489): Claude Code rotated the slot's token while the config
+        named another slot, so no collect pass could attribute it.
+
+        Strictly newer and a full token pair only; equal, older, unreadable or
+        partial leaves the backup as it was. The caller has already written
+        the safety copy, so this never removes the only copy of anything.
+        Called inside the switch's locks. Never raises.
+        """
+        try:
+            live = oauth.extract_oauth_data(original_creds) or {}
+            if not (live.get("accessToken") and live.get("refreshToken")):
+                return False
+            email = data.get("accounts", {}).get(foreign_slot, {}).get("email", "")
+            backup, unreadable = self._read_account_credentials_ex(
+                foreign_slot, email
+            )
+            if unreadable:
+                return False
+            stored = oauth.extract_oauth_data(backup) or {}
+            if float(live.get("expiresAt") or 0) <= float(
+                stored.get("expiresAt") or 0
+            ):
+                return False
+            self._write_account_credentials(foreign_slot, email, original_creds)
+            self._logger.info(
+                "Resynced account %s's backup to its newer live credential "
+                "(found under another account's config label; the safety "
+                "copy is kept).",
+                foreign_slot,
+            )
+            return True
+        except Exception:
+            self._logger.warning(
+                "Could not advance account %s's backup to its newer live "
+                "credential; the safety copy keeps it.",
+                foreign_slot, exc_info=True,
+            )
+            return False
 
     def _read_target_credentials(self, account_num: str, email: str) -> str:
         """The switch target's stored credential, or a SwitchError naming why.
@@ -7976,7 +8235,7 @@ class ClaudeAccountSwitcher:
                 if kind in (
                     "foreign", "alien", "known-foreign", "unattributed",
                 ):
-                    # Positively not this slot's bytes: never into a slot;
+                    # Positively not this slot's bytes: never into this slot;
                     # never silently destroyed. The safety copy (which raises
                     # on failure, aborting before the live store is
                     # overwritten) is the license to proceed.
@@ -7984,7 +8243,18 @@ class ClaudeAccountSwitcher:
                         original_creds, kind, current_account,
                         provenance.get("resolved"),
                     )
-                    if kind == "foreign":
+                    if kind == "foreign" and self._rescue_foreign_successor(
+                        foreign_slot, data, original_creds
+                    ):
+                        msg = (
+                            "Credential ownership mismatch detected. The live "
+                            f"credential belongs to Account-{foreign_slot} "
+                            "and is newer than its stored backup, so Account-"
+                            f"{foreign_slot}'s backup was updated to it (a "
+                            "safety copy is kept). Nothing was written into "
+                            f"Account-{current_account}."
+                        )
+                    elif kind == "foreign":
                         msg = (
                             "Credential ownership mismatch detected. The live "
                             "credential was preserved and was not written "
@@ -8022,9 +8292,9 @@ class ClaudeAccountSwitcher:
                     else:
                         warnings_out.append(msg)
                 elif kind == "foreign-synced":
-                    # Another managed account's bytes, and that slot already
-                    # holds this lineage — nothing needs preserving, nothing
-                    # may be written.
+                    # Another slot's stored backup already holds this
+                    # lineage — nothing needs preserving, nothing may be
+                    # written.
                     msg = (
                         "Credential ownership mismatch detected. The live "
                         f"credential already matches Account-{foreign_slot}'s "
@@ -8035,22 +8305,70 @@ class ClaudeAccountSwitcher:
                         warning(msg)
                     else:
                         warnings_out.append(msg)
-                elif kind == "wiped":
-                    # Claude Code emptied the live token fields in place
-                    # (its invalid_grant reaction). The blob carries nothing
-                    # to preserve and writing it would replace the slot's
-                    # only surviving refresh token with empty strings — the
-                    # exact destruction chain observed in the field. Config
-                    # backup only; the slot's credential backup is the
-                    # recovery path.
+                elif kind == "api-key-mismatch":
+                    # The slot stores a Console key and the live bytes are
+                    # not one, so they are never its backup. An item holding
+                    # only MCP sign-ins is the ordinary state while a key is
+                    # active and carries nothing to keep: log only. A login
+                    # is preserved like any other displaced login before the
+                    # switch replaces it.
+                    live_login = oauth.extract_oauth_data(original_creds) or {}
+                    if live_login.get("accessToken") or live_login.get(
+                        "refreshToken"
+                    ):
+                        self._stash_live_credential(
+                            original_creds, kind, current_account,
+                            provenance.get("resolved"),
+                        )
+                        msg = (
+                            "The live store holds a Claude login instead of "
+                            f"Account-{current_account}'s API key. The stored "
+                            "key was kept and the login was preserved, not "
+                            f"written into Account-{current_account}. If you "
+                            "need that account, log in as it and run: "
+                            "cswap add"
+                        )
+                        if emit_output:
+                            warning(msg)
+                        else:
+                            warnings_out.append(msg)
                     self._write_account_config(
                         current_account, current_email, original_config
                     )
+                    self._logger.info(
+                        f"Backed up account {current_account} (config only; "
+                        "the live credentials are not an API key)"
+                    )
+                elif kind in ("wiped", "oauth-absent"):
+                    # Writing the live side would replace the slot's only
+                    # surviving refresh token: "wiped" is Claude Code
+                    # emptying the token fields in place (its invalid_grant
+                    # reaction), "oauth-absent" an API key or mcpOAuth-only
+                    # leftover in the live position. Config backup only; the
+                    # slot's credential backup is the recovery path. A key
+                    # that no slot stores is the one thing here to preserve.
+                    if looks_like_api_key(original_creds) and not any(
+                        self._read_account_credentials(n, a.get("email", ""))
+                        == original_creds
+                        for n, a in data.get("accounts", {}).items()
+                    ):
+                        self._stash_live_credential(
+                            original_creds, kind, current_account,
+                            provenance.get("resolved"),
+                        )
+                    self._write_account_config(
+                        current_account, current_email, original_config
+                    )
+                    cause = {
+                        "wiped": "The live credential's tokens were wiped "
+                        "(Claude Code clears them when a refresh is "
+                        "rejected).",
+                        "oauth-absent": "The live credential holds no Claude "
+                        "login (an API key, or an emptied credentials store).",
+                    }[kind]
                     msg = (
-                        "The live credential's tokens were wiped (Claude "
-                        "Code clears them when a refresh is rejected). "
-                        f"Account-{current_account}'s stored backup was "
-                        "kept. If the account cannot authenticate after "
+                        f"{cause} Account-{current_account}'s stored backup "
+                        "was kept. If the account cannot authenticate after "
                         "switching back, log in with Claude Code and run: "
                         "cswap add"
                     )
@@ -8060,8 +8378,9 @@ class ClaudeAccountSwitcher:
                         warnings_out.append(msg)
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
-                    # failure, malformed response, non-OAuth blob). Fail
-                    # open: exact pre-fix backup. Most such divergences are
+                    # failure, malformed response, non-OAuth blob) and no
+                    # other slot stores these bytes. Fail open: exact
+                    # pre-fix backup. Most such divergences are
                     # the account's own rotation — skipping the backup would
                     # leave the slot holding a consumed token — and the
                     # .prev retention inside the write gives even a wrong
