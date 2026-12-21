@@ -167,6 +167,15 @@ def is_setup_token_credential(creds: str | None) -> bool:
 # instant (request hygiene; see issue #85).
 _FETCH_STAGGER_S = 0.25
 
+# How long the consume gate lets each network step of a refresh POST take. A
+# grant is single-use: once the request is out, giving up on a slow reply
+# loses the successor while the server retires the token cswap still holds.
+# 30 s is what Claude Code gives the same request (per upstream 8042fe0). Only
+# for the gate, which holds nothing but its own per-slot lock across the POST;
+# the active-account refresh runs under locks others wait 10 s for and keeps
+# its 6 s.
+GATE_REFRESH_TIMEOUT_S = 30.0
+
 # Show a "· Xm ago" age note on displayed usage older than this. Inside the
 # serve TTL the data is current by design (that is the polling cadence), so
 # an age note there would be permanent noise.
@@ -2347,8 +2356,10 @@ class ClaudeAccountSwitcher:
         # window where a second gate re-read the unchanged backup and POSTed
         # the same one-time-use grant (freshen vs collector). This dedicated
         # lock is contended ONLY by other gates — waiting on it is exactly
-        # the serialization wanted, and the POST is bounded (10 s), so a
-        # loser waits briefly or defers.
+        # the serialization wanted. The POST is bounded
+        # (``GATE_REFRESH_TIMEOUT_S`` per step) and can outlast a loser's
+        # 10 s acquire; that loser defers (``consume-busy``) instead of
+        # POSTing a grant that is still on the wire.
         consume_lock = FileLock(
             self.credentials_dir / f".consume-{account_num}.lock"
         )
@@ -2547,7 +2558,9 @@ class ClaudeAccountSwitcher:
             # never fires and the POST proceeds.
             return oauth.RefreshOutcome(refresh_input, None, None, consumed_fp)
 
-        result = oauth.try_refresh_oauth_credentials(refresh_input)
+        result = oauth.try_refresh_oauth_credentials(
+            refresh_input, timeout_s=GATE_REFRESH_TIMEOUT_S
+        )
         if result.error is not None or not result.credentials:
             # Strike binding must follow the POSTed bytes: the gate may have
             # substituted a locked re-read or the session profile for the

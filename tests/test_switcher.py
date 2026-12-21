@@ -2141,6 +2141,27 @@ class TestActiveAccountRefresh:
         write_live.assert_called_once_with(self._REFRESHED)
         write_backup.assert_called_once_with("1", "test@example.com", self._REFRESHED)
 
+    def test_the_active_refresh_keeps_its_short_wait(
+        self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
+    ):
+        """This POST runs under the locks a `cswap switch` waits 10 s for, so
+        it does not take the gate's longer wait."""
+        switcher = self._switcher(sample_sequence_data)
+
+        with patch.object(switcher, "_read_credentials", return_value=self._EXPIRED), \
+             patch.object(
+                 switcher, "_read_account_credentials", return_value=self._EXPIRED
+             ), \
+             patch.object(switcher, "_write_credentials"), \
+             patch.object(switcher, "_write_account_credentials"), \
+             patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._REFRESHED, None)) as post, \
+             patch("claude_swap.oauth.try_fetch_usage_for_account",
+                   return_value=oauth.UsageOutcome({"five_hour": {"pct": 10}})):
+            switcher._fetch_active_usage("1", "test@example.com", self._EXPIRED)
+
+        assert post.call_args.kwargs == {"timeout_s": 6.0}
+
     def test_owner_present_no_longer_blocks_the_refresh(
         self, temp_home: Path, mock_claude_config: Path, sample_sequence_data: dict
     ):
@@ -11348,6 +11369,85 @@ class TestGateUltraReviewFixes:
             f"got {out.error!r}: contention reads as a transient failure and "
             "surfaces as (network?)"
         )
+
+    def test_the_gate_waits_as_long_as_claude_code_does(
+        self, temp_home: Path, sample_sequence_data: dict
+    ):
+        """Once the request is out, giving up on a slow reply loses the
+        successor, so the gate waits 30 s for it, not 10 s."""
+        from claude_swap import switcher as switcher_mod
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   return_value=oauth.RefreshOutcome(self._NEW, None)) as post:
+            s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert switcher_mod.GATE_REFRESH_TIMEOUT_S == 30.0
+        assert post.call_args.kwargs == {"timeout_s": 30.0}
+
+    def test_callers_that_give_up_waiting_on_a_slow_post_never_post_it_again(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch,
+        caplog,
+    ):
+        """The POST can now outlast every other caller's lock wait. While it
+        is on the wire, a second gate and the active-account refresh give up
+        without POSTing or a verdict about the account, and the slot lock
+        stays free for a switch."""
+        from claude_swap.locking import FileLock as real_filelock
+
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+
+        # Same lock, shorter patience: the wait expires before the reply.
+        monkeypatch.setattr(
+            "claude_swap.switcher.FileLock",
+            lambda path, timeout=0.2: real_filelock(path, timeout=0.2),
+        )
+        posts = []
+        seen = {}
+
+        def slow_post(credentials, **_kw):
+            posts.append(credentials)
+            if len(posts) > 1:
+                return oauth.RefreshOutcome(None, "invalid_grant")
+            other = ClaudeAccountSwitcher()
+            seen["gate"] = other.consume_backup_grant(
+                "1", "test@example.com", self._OLD
+            )
+            seen["active"] = other._fetch_active_usage(
+                "1", "test@example.com", self._OLD
+            )
+            slot_lock = real_filelock(s.lock_file)
+            seen["slot_lock_free"] = slot_lock.acquire(timeout=0)
+            slot_lock.release()
+            return oauth.RefreshOutcome(self._NEW, None)
+
+        caplog.set_level("INFO", logger="claude-swap")
+        # The live login is this slot's own (the pass that began before or
+        # after a switch), so the active path has a grant it could send.
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials",
+                   side_effect=slow_post), \
+             patch.object(
+                 ClaudeAccountSwitcher, "_read_credentials",
+                 return_value=self._OLD,
+             ):
+            out = s.consume_backup_grant("1", "test@example.com", self._OLD)
+            # The deferred caller's next pass, still on its old snapshot.
+            again = s.consume_backup_grant("1", "test@example.com", self._OLD)
+
+        assert posts == [self._OLD], "the grant was sent more than once"
+        assert seen["gate"].error == "consume-busy"
+        assert seen["gate"].credentials is None
+        assert "Credential locks held elsewhere" in caplog.text
+        assert seen["active"].error is None
+        assert seen["active"].struck_fp is None
+        assert seen["active"].sentinel == USAGE_TOKEN_EXPIRED
+        assert seen["slot_lock_free"]
+        assert out.error is None
+        assert again.error is None and again.credentials == self._NEW
+        assert s._read_account_credentials("1", "test@example.com") == self._NEW
 
     # -- exception containment (findings: window-3 persist raise) --------
 

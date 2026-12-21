@@ -778,6 +778,17 @@ class SessionManager:
                     f"earns a strike. If the slot strikes, log in again and "
                     f"re-add it: cswap --add-account --slot {account_num}"
                 )
+            if outcome.error == "consume-busy":
+                # Another cswap is refreshing this slot and its POST can
+                # outlast our wait for the lock. The backup still holds the
+                # generation being spent, so seeding from it hands claude a
+                # refresh token that is dead once that reply lands.
+                raise SessionError(
+                    f"Another cswap is refreshing Account-{account_num}'s "
+                    f"token right now, so its stored copy is about to be "
+                    f"replaced. Nothing was changed — please retry in a "
+                    f"moment."
+                )
             if outcome.error is not None:
                 warning(
                     f"Could not refresh the token for Account-{account_num}; "

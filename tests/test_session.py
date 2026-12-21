@@ -403,6 +403,30 @@ class TestBootstrap:
         assert (session_dir / ".credentials.json").read_text() == CREDS
         assert "Could not refresh" in capsys.readouterr().out
 
+    def test_a_refresh_in_flight_elsewhere_refuses_instead_of_seeding(
+        self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch, capsys
+    ):
+        """The gate's POST can outlast our wait for its lock. The backup then
+        holds the generation being spent, and a profile seeded from it gets
+        invalid_grant on claude's first refresh."""
+        monkeypatch.setattr(
+            ClaudeAccountSwitcher, "consume_backup_grant",
+            lambda self, num, email, snap: oauth.RefreshOutcome(
+                None, "consume-busy"
+            ),
+        )
+        with pytest.raises(SessionError, match="retry in a moment"):
+            manager.setup_session("2", share=False)
+
+        session_dir = session_dir_for(
+            seeded_switcher.backup_dir, ACCOUNT_NUM, ACCOUNT_EMAIL
+        )
+        assert not (session_dir / ".credentials.json").exists()
+        assert seeded_switcher.read_account_credentials(
+            ACCOUNT_NUM, ACCOUNT_EMAIL
+        ) == CREDS
+        assert "continuing with" not in capsys.readouterr().out
+
     def test_setup_token_account_skips_refresh_silently(
         self, manager, seeded_switcher, auth_status_tracks_seed, monkeypatch, capsys
     ):
