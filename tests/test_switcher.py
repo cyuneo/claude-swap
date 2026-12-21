@@ -7753,21 +7753,32 @@ class TestProvenanceGuard:
         (entry_id,) = switcher.list_unclaimed_credentials()
         assert _read_safety_copy(switcher, entry_id) == live
 
-    def test_own_rotation_of_a_slot_without_a_uuid_stays_its_own(
+    @pytest.mark.parametrize("slot_org, login_org", [
+        ("", ""), ("", "org-b"), ("org-3", ""),
+    ])
+    @pytest.mark.parametrize("own", ["setup-token", "oauth"])
+    def test_a_slot_without_a_uuid_is_not_given_a_login_another_slot_fits(
         self, temp_home, mock_claude_config, sample_sequence_data,
+        own, slot_org, login_org,
     ):
-        """Ids without an organization that fit another slot do not take the
-        login away from a labelled slot that records no uuid."""
+        """`cswap add-token` records no uuid. The login's ids fit slot 3 with
+        the organization uncertain: neither slot takes it, a safety copy
+        does."""
         self._add_third_slot(sample_sequence_data)
-        sample_sequence_data["accounts"]["3"]["organizationUuid"] = "org-3"
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = slot_org
         sample_sequence_data["accounts"]["1"]["uuid"] = ""
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
-        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        mine = self._A1_BACKUP if own == "oauth" else json.dumps(
+            {"claudeAiOauth": {"accessToken": "sk-setup-1"}}
+        )
+        creds_store[("1", "test@example.com")] = mine
         good = self._oauth("sk-3", "rt-3-good", 1_000)
         creds_store[("3", "account3@example.com")] = good
-        live = self._login_with_ids("sk-1n", "rt-1n", 2_000, "uuid-3")
+        live = self._login_with_ids(
+            "sk-3n", "rt-3n", 2_000, "uuid-3", login_org,
+        )
         patches = self._install_store_patches(
             switcher, creds_store, configs_store, {"creds": live},
         )
@@ -7776,8 +7787,90 @@ class TestProvenanceGuard:
         finally:
             for p in patches:
                 p.stop()
-        assert creds_store[("1", "test@example.com")] == live
+        assert creds_store[("1", "test@example.com")] == mine
         assert creds_store[("3", "account3@example.com")] == good
+        (entry_id,) = switcher.list_unclaimed_credentials()
+        assert _read_safety_copy(switcher, entry_id) == live
+
+    def test_an_exact_slot_wins_over_an_outgoing_slot_without_organization(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """One person, two organizations: the lookup names slot 3's exactly,
+        and slot 1 has the same uuid but records no organization."""
+        self._add_third_slot(sample_sequence_data)
+        accounts = sample_sequence_data["accounts"]
+        accounts["3"]["organizationUuid"] = "org-3"
+        accounts["1"]["uuid"] = "uuid-3"
+        accounts["1"]["organizationUuid"] = ""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        creds_store[("3", "account3@example.com")] = self._oauth(
+            "sk-3", "rt-3-old", 1_000,
+        )
+        live = self._oauth("sk-3n", "rt-3n", 2_000)
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            self._switch_to_two(switcher, {
+                "uuid": "uuid-3", "email": "account3@example.com",
+                "organizationUuid": "org-3",
+            })
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("3", "account3@example.com")] == live
+
+    def test_a_damaged_outgoing_backup_does_not_stop_the_switch(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = "[]"
+        live = self._oauth("sk-1n", "rt-1n", 2_000)
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            result = self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert result["switched"] is True
+        assert creds_store[("1", "test@example.com")] == live
+
+    def test_the_lookup_overrules_the_ids_before_a_slot_is_written(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """A lookup that names another person keeps the login out of the slot
+        its embedded ids name."""
+        self._add_third_slot(sample_sequence_data)
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = "org-3"
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        good = self._oauth("sk-3", "rt-3-good", 1_000)
+        creds_store[("3", "account3@example.com")] = good
+        live = self._login_with_ids("sk-n", "rt-n", 2_000, "uuid-3", "org-3")
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            self._switch_to_two(switcher, {
+                "uuid": "uuid-x", "email": None, "organizationUuid": None,
+            })
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("3", "account3@example.com")] == good
+        (entry_id,) = switcher.list_unclaimed_credentials()
+        assert _read_safety_copy(switcher, entry_id) == live
 
     @pytest.mark.parametrize("stored, ahead", [
         ("[]", None),  # a damaged backup does not stop the switch
@@ -11152,14 +11245,21 @@ class TestConsumeGate:
         default = temp_home / ".claude" / ".credentials.json"
         default.parent.mkdir(exist_ok=True)
         default.write_text(self._OLD)
-        profile = temp_home / "session-profile"
-        profile.mkdir()
+        profile = s.backup_dir / "sessions" / "1-test"
+        profile.mkdir(parents=True)
         monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
 
         with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
             result = s.consume_backup_grant("1", "test@example.com", self._OLD)
         post.assert_not_called()
         assert result.error == "live-login"
+
+        # Under a profile of the user's own the default file may be a leftover.
+        other = temp_home / "other-profile"
+        other.mkdir()
+        with monkeypatch.context() as m:
+            m.setenv("CLAUDE_CONFIG_DIR", str(other))
+            assert s._live_login_holds(self._OLD) is False
 
         default.write_text("[]")
         assert s._live_login_holds(self._OLD) is False

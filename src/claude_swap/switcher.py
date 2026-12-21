@@ -2759,8 +2759,13 @@ class ClaudeAccountSwitcher:
         if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
             return False
         wanted = oauth.credential_fingerprint(credentials)
-        default = get_default_claude_config_home() / ".credentials.json"
-        if default != get_credentials_path():
+        # Only from a session's profile: under any other CLAUDE_CONFIG_DIR a
+        # default file may be a leftover nobody uses, and would stop this
+        # account's refresh for good.
+        if (self.backup_dir / "sessions").resolve() in (
+            get_credentials_path().resolve().parents
+        ):
+            default = get_default_claude_config_home() / ".credentials.json"
             try:
                 if oauth.credential_fingerprint(
                     default.read_text(encoding="utf-8")
@@ -7304,6 +7309,16 @@ class ClaudeAccountSwitcher:
             return "noop-diverged", None
         return "reconcile", provenance
 
+    def _read_comparable_backup(self, slot: str, email: str) -> str:
+        """The slot's stored credential for comparing with the live one. One
+        that is JSON but not an object is damaged and holds no login: ""."""
+        backup = self._read_account_credentials(slot, email)
+        try:
+            oauth.extract_oauth_data(backup)
+        except AttributeError:
+            return ""
+        return backup
+
     def _prefetch_live_identity(self) -> dict:
         """Resolve the live credential's owner BEFORE the locks are taken.
 
@@ -7335,7 +7350,7 @@ class ClaudeAccountSwitcher:
         slot = self._find_account_slot(data, identity[0], identity[1])
         if slot is None:
             return result
-        backup = self._read_account_credentials(slot, identity[0])
+        backup = self._read_comparable_backup(slot, identity[0])
         if backup == live or (
             oauth.credential_fingerprint(backup)
             == oauth.credential_fingerprint(live)
@@ -7465,7 +7480,7 @@ class ClaudeAccountSwitcher:
         """The ownership half of :meth:`_classify_outgoing_credential`: whose
         bytes the live credential holds, before the outgoing slot's kind has
         its say."""
-        backup = self._read_account_credentials(current_account, current_email)
+        backup = self._read_comparable_backup(current_account, current_email)
         if backup and backup == original_creds:
             return ("own-bytes", None)
         if backup and (
@@ -7519,10 +7534,20 @@ class ClaudeAccountSwitcher:
         # Outgoing-slot uuid match first: robust to partial responses (a
         # drifted schema may drop email/organization) and to an account
         # whose email changed. Organization must agree only when both sides
-        # record one — the codebase's usual leniency for org matching.
+        # record one — the codebase's usual leniency for org matching. That
+        # leniency yields to a slot matching exactly: one person's accounts
+        # in two organizations share a uuid.
         own = data.get("accounts", {}).get(current_account, {})
         own_uuid = (own.get("uuid") or "").strip()
         own_org = own.get("organizationUuid", "") or ""
+        if r_uuid and r_org and r_org != own_org:
+            for num, acct in data.get("accounts", {}).items():
+                if (
+                    num != current_account
+                    and (acct.get("uuid") or "").strip() == r_uuid
+                    and acct.get("organizationUuid") == r_org
+                ):
+                    return self._foreign_verdict(num, original_creds, data)
         if r_uuid and own_uuid and r_uuid == own_uuid and (
             not r_org or not own_org or r_org == own_org
         ):
@@ -7578,16 +7603,12 @@ class ClaudeAccountSwitcher:
         """``"foreign-synced"`` when ``slot``, the owner of the live
         credential, already stores this lineage, else ``"foreign"``."""
         email = data.get("accounts", {}).get(slot, {}).get("email", "")
-        backup = self._read_account_credentials(slot, email)
-        try:
-            synced = bool(backup) and (
-                backup == original_creds
-                or oauth.credential_fingerprint(backup)
-                == oauth.credential_fingerprint(original_creds)
-            )
-        except AttributeError:  # JSON, but not an object: not a login
-            synced = False
-        if synced:
+        backup = self._read_comparable_backup(slot, email)
+        if backup and (
+            backup == original_creds
+            or oauth.credential_fingerprint(backup)
+            == oauth.credential_fingerprint(original_creds)
+        ):
             return ("foreign-synced", slot)
         return ("foreign", slot)
 
@@ -7622,19 +7643,6 @@ class ClaudeAccountSwitcher:
         """
         ids = self._login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
-        accounts = data.get("accounts", {})
-        if (
-            owner is not None
-            and owner != current_account
-            and not accounts.get(current_account, {}).get("uuid")
-            and not (
-                ids[1]
-                and ids[1] == accounts[owner].get("organizationUuid")
-            )
-        ):
-            # This slot records no uuid, so the login may as well be its own
-            # rotation: only an exact match names another owner.
-            owner = None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
         if self._probe_verdicts.get(
@@ -7818,6 +7826,8 @@ class ClaudeAccountSwitcher:
                 if provenance.get("live") == original_creds
                 else None
             ) or {}
+            if resolved.get("uuid") and resolved["uuid"] != slot.get("uuid"):
+                return False
             ids = self._login_account_ids(original_creds)
             if not (
                 (resolved.get("uuid"), resolved.get("organizationUuid")) == owner
