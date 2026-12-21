@@ -114,6 +114,9 @@ class AutoSwitchSettings:
     # Pause: while set and not expired, a running `cswap auto` keeps polling
     # but never switches. Epoch seconds, or "forever". None = not paused.
     paused_until: float | str | None = None
+    # While paused, still leave an account that is out (at its limit, its
+    # personal limit, or unreadable): only the switches before it wait.
+    pause_at_limit: bool = False
 
 
 @dataclass(frozen=True)
@@ -263,6 +266,10 @@ SETTING_SPECS: dict[str, SettingSpec] = {
             help="Pause auto-switching until this epoch second, or 'forever'",
         ),
         SettingSpec(
+            "autoswitch", "pauseAtLimit", "pause_at_limit", "bool",
+            help="While paused, still switch away from an account at its limit (set by cswap auto --pause --at-limit)",
+        ),
+        SettingSpec(
             "claude", "disableAccountDialog", "disable_account_dialog", "bool",
             help="Open Claude Code sessions continue after a switch without asking (sets a variable in Claude Code's settings.json)",
         ),
@@ -328,7 +335,11 @@ def _clamped(settings: AutoSwitchSettings) -> AutoSwitchSettings:
             clamped = num(value, spec.default, spec.lo, spec.hi)
             kwargs[spec.field] = int(clamped) if spec.kind == "int" else clamped
         elif spec.kind == "bool":
-            kwargs[spec.field] = bool(value)
+            # A pause meant to be complete must not let switches through over
+            # a hand-written "false": only a real true turns this one on.
+            kwargs[spec.field] = (
+                value is True if spec.field == "pause_at_limit" else bool(value)
+            )
         elif spec.kind == "pause":
             kwargs[spec.field] = normalize_paused_until(value)
         elif spec.kind == "steps":

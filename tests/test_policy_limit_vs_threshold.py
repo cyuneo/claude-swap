@@ -469,3 +469,69 @@ class TestAutoViewRoles:
         text = event_text(event, palette=Palette.DARK)
         styles = {str(span.style) for span in text.spans}
         assert str(getattr(Palette.DARK, role)) in styles
+
+
+class TestPauseAtLimit:
+    """`cswap auto --pause --at-limit`: only a real limit moves the account."""
+
+    @pytest.fixture
+    def paused(self, th):
+        th.switcher.backup_dir.mkdir(parents=True, exist_ok=True)
+        settings_path(th.switcher.backup_dir).write_text(
+            json.dumps({"autoswitch": {"pausedUntil": "forever", "pauseAtLimit": True}})
+        )
+        return th
+
+    @pytest.mark.parametrize("own, stays, leaves", [
+        ({"max_7d": 95}, _u(91, 20), _u(20, 95)),
+        ({"max_5h": 95}, _u(20, 91), _u(95, 20)),
+        ({"max_5h": 50}, _u(20, 95), _u(50, 95)),
+    ])
+    def test_a_window_without_its_own_limit_waits(self, paused, own, stays, leaves):
+        set_account_policy(paused.switcher.backup_dir, "b@example.com", "", **own)
+        rest = {"1": _u(10), "3": _u(0)}
+        assert paused.tick_with_usage({**rest, "2": stays}) is TickOutcome.NO_ACTION
+        assert _of(paused, NoSwitchEvent)[-1].reason == "paused"
+        assert not _of(paused, PolicyLimitEvent)
+        paused.clock.advance(600)
+        assert paused.tick_with_usage({**rest, "2": leaves}) is TickOutcome.SWITCHED
+        assert _of(paused, SwitchEvent)[0].trigger == "policy-limit"
+
+    def test_a_closed_schedule_is_no_limit(self, paused):
+        set_account_policy(
+            paused.switcher.backup_dir, "b@example.com", "",
+            schedule=(_window(paused.clock.now, 60, 120),),
+        )
+        rest = {"1": _u(10), "3": _u(0)}
+        assert paused.tick_with_usage({**rest, "2": _u(10)}) is TickOutcome.NO_ACTION
+        assert _of(paused, NoSwitchEvent)[-1].reason == "paused"
+        assert not _of(paused, PolicyLimitEvent)
+        paused.clock.advance(600)
+        assert paused.tick_with_usage({**rest, "2": _u(100)}) is TickOutcome.SWITCHED
+
+    def test_an_api_key_account_stays(self, temp_home):
+        h = EngineHarness(temp_home, include_api_key_accounts=True)
+        h.seed(1, "a@example.com")
+        h.seed(2, "key@token.local")
+        h.make_live("key@token.local", 2)
+        data = h.switcher._get_sequence_data()
+        data["accounts"]["2"]["kind"] = "api_key"
+        h.switcher._write_json(h.switcher.sequence_file, data)
+        settings_path(h.switcher.backup_dir).write_text(
+            json.dumps({"autoswitch": {"pausedUntil": "forever", "pauseAtLimit": True,
+                                       "includeApiKeyAccounts": True}})
+        )
+        for _ in range(5):
+            assert h.tick_with_usage({"1": _u(10), "2": "api key"}) is TickOutcome.NO_ACTION
+            no = _of(h, NoSwitchEvent)[-1]
+            assert no.reason == "paused" and "at the limit" not in no.detail
+            h.clock.advance(60)
+        # and none is put on a key: nothing would take it off before the end
+        h.make_live("a@example.com", 1)
+        assert h.tick_with_usage({"1": _u(100), "2": "api key"}) is TickOutcome.BLOCKED
+        assert not _of(h, SwitchEvent)
+
+    def test_below_its_own_limit_it_says_paused(self, paused):
+        set_account_policy(paused.switcher.backup_dir, "b@example.com", "", max_5h=50)
+        paused.tick_with_usage({"1": _u(10), "2": _u(20), "3": _u(0)})
+        assert _of(paused, NoSwitchEvent)[-1].reason == "paused"

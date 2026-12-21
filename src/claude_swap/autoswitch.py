@@ -356,6 +356,9 @@ def _pause_detail(paused_until: float | str) -> str:
     return f"until {stamp} (cswap auto --resume to end early)"
 
 
+_PAUSE_AT_LIMIT_NOTE = "; still switches at the limit"
+
+
 def pct_label(value: float) -> str:
     """A percentage for display, as configured: 85.555555 stays itself
     (never a rounded "85.5556") and 99.9 never becomes a lying "100" the
@@ -1219,6 +1222,8 @@ class AutoSwitchEngine:
         self._last_tick_at: float | None = None
         self._tick_record: dict = {}
         self._paused_until: float | str | None = None
+        # The pause lets limit escapes through (autoswitch.pauseAtLimit).
+        self._pause_at_limit = False
         self._in_loop = False
         # Account records that disagree over the shared credential file
         # (switcher._config_split), checked once per real tick.
@@ -2279,8 +2284,13 @@ class AutoSwitchEngine:
             elif learn and key == "five_hour":
                 # Against the line any other account would have, also while
                 # this one stays: that is when its readings start to matter.
+                # Paused with pauseAtLimit only the limits matter: its own
+                # (at its max line), then 100%.
+                due = min(line, work_line)
+                if self._paused_until is not None:
+                    due = limits[key] if reading[0] < limits[key] else 100.0
                 self._maybe_poll_urgently(
-                    current, entry, reading[0], min(line, work_line), rate, now
+                    current, entry, reading[0], due, rate, now
                 )
 
         # Spread: the round over every eligible account's 5h usage.
@@ -2510,7 +2520,7 @@ class AutoSwitchEngine:
         the last reading, never during a 429 floor, backoff or adopted hold,
         at most BURN_URGENT_MAX_PER_HOUR times an hour. Only when the reading
         can still change what happens: not at or over the line (the engine
-        already knows), not paused, not on a manual hold."""
+        already knows), not under a full pause, not on a manual hold."""
         if pct >= line or pct >= 100.0:
             return
         eta = bl.seconds_to_line(pct, line, rate)
@@ -2524,7 +2534,8 @@ class AutoSwitchEngine:
         cadence, within the limits ``_maybe_poll_urgently`` lists; None when
         it cannot come any sooner than planned."""
         next_poll = getattr(entry, "next_poll_at", None)
-        if self.dry_run or next_poll is None or self._paused_until is not None:
+        paused = self._paused_until is not None and not self._pause_at_limit
+        if self.dry_run or next_poll is None or paused:
             return None
         if entry.recent_429(now) or entry.in_backoff(now) or entry.held(now):
             return None
@@ -2847,7 +2858,11 @@ class AutoSwitchEngine:
         usage = projected
         headroom = _headroom_by_account(usage, self._models)
 
-        if self._paused_until is not None:
+        if self._paused_until is not None and (
+            not self._pause_at_limit
+            # no limit to reach: only its unreadable usage would move it
+            or self.switcher.account_kind_for(current) == "api_key"
+        ):
             # Paused: the poll above keeps every view live, but nothing
             # below may switch — not even a limit escape.
             self._emit(
@@ -2869,10 +2884,13 @@ class AutoSwitchEngine:
             )
             return TickOutcome.NO_ACTION
 
-        self._note_schedule(
-            policy, active_status, current, quarantined, usage, real_usage,
-            thresholds,
-        )
+        if self._paused_until is None:
+            self._note_schedule(
+                policy, active_status, current, quarantined, usage, real_usage,
+                thresholds,
+            )
+        else:  # paused, limits only: no schedule asks for anything
+            self._schedule_due = self._schedule_open = False
         active_headroom = headroom.get(current)
         active_binding: BindingWindow | None = None
         if active_headroom is not None:
@@ -2942,6 +2960,13 @@ class AutoSwitchEngine:
                     trigger = "consume-first"
             elif active_headroom <= 0:
                 trigger = "at-limit"
+            elif self._paused_until is not None and not (
+                active_policy is not None
+                and any(w.own and w.blocked for w in active_policy.windows)
+            ):
+                # Paused with pauseAtLimit: a window over a mere switch line
+                # and a closed schedule are no limits; the pause holds.
+                trigger = "proactive"
             elif active_policy is not None and active_policy.blocked:
                 # Personal hard limit: an escape like at-limit (no hysteresis,
                 # no cooldown), but NOT an Anthropic rate limit — say so.
@@ -3048,6 +3073,11 @@ class AutoSwitchEngine:
         # An escape is judged on real numbers from here on: the active account
         # is really out, so what a target would burn must not hide real room.
         escaping = trigger in ("at-limit", "policy-limit", "failover")
+        if self._paused_until is not None and not escaping:
+            # Paused with autoswitch.pauseAtLimit: only an account that is out
+            # moves.
+            self._emit(NoSwitchEvent(reason="paused"))
+            return TickOutcome.NO_ACTION
         if escaping:
             usage = real_usage
             headroom = real_headroom
@@ -3089,7 +3119,9 @@ class AutoSwitchEngine:
         # incident, the scoping, and the release.
         api_key_candidates = (
             [n for n in candidates if self.switcher.account_kind_for(n) == "api_key"]
-            if settings.include_api_key_accounts
+            # Not during a pause (pauseAtLimit): nothing would leave a key
+            # again before its end, and a key is paid by use.
+            if settings.include_api_key_accounts and self._paused_until is None
             else []
         )
         if trigger in _VOLUNTARY_POLICY_TRIGGERS and not oauth_candidates:
@@ -3120,7 +3152,7 @@ class AutoSwitchEngine:
         if not oauth_candidates and not api_key_candidates:
             # Won't change until the user adds/recovers an account — no point
             # re-polling at full cadence.
-            self._blocked_wait_long = True
+            self._blocked_wait_long = self._paused_until is None
             self._emit(NoSwitchEvent(reason="no-candidates"))
             return TickOutcome.BLOCKED
 
@@ -5259,6 +5291,21 @@ class AutoSwitchEngine:
         return datetime.fromtimestamp(earliest, tz=timezone.utc)
 
     def _emit(self, event: AutoSwitchEvent) -> None:
+        if (
+            self._paused_until is not None
+            and self._pause_at_limit
+            and isinstance(event, NoSwitchEvent)
+            and event.reason in ("below-threshold", "below-personal-limit", "paused")
+            # (a "paused" that has its text already: on an API key)
+            and not (event.reason == "paused" and event.detail)
+        ):
+            # Paused with autoswitch.pauseAtLimit: an account under its line
+            # stays for the pause too; say so, and that the limit still moves.
+            event = replace(
+                event,
+                reason="paused",
+                detail=_pause_detail(self._paused_until) + _PAUSE_AT_LIMIT_NOTE,
+            )
         self._note_event(event)
         self.on_event(event)
 
@@ -5301,7 +5348,9 @@ class AutoSwitchEngine:
         even without a settings loader). None = not paused."""
         try:
             if self._settings_file_ok():
-                value = load_settings(self.switcher.backup_dir).paused_until
+                loaded = load_settings(self.switcher.backup_dir)
+                value = loaded.paused_until
+                self._pause_at_limit = loaded.pause_at_limit
             else:
                 # Unreadable file: keep the pause last seen, never resume
                 # (or pause) on a half-written settings.json.
@@ -5335,6 +5384,7 @@ class AutoSwitchEngine:
             # forceAt: {window, pct} | null, forceAtTime}; else null.
             "waitingIdle": rec.get("waitingIdle"),
             "paused": self._paused_until is not None,
+            "pauseAtLimit": self._paused_until is not None and self._pause_at_limit,
             # The active account's effective line and why (numbers only).
             "effectiveLine": dict(self._line_info) or None,
             "settings": {
@@ -5355,6 +5405,7 @@ class AutoSwitchEngine:
                 # Whether a hook is set, not the command line itself.
                 "onSwitchCommand": bool(s.on_switch_command),
                 "pausedUntil": self._paused_until,
+                "pauseAtLimit": self._pause_at_limit,
             },
         }
         # The files this process reads, so `cswap policy list --json` in

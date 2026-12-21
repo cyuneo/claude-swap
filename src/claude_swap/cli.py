@@ -1156,6 +1156,8 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         "capacityDefaultRatio": wcap.DEFAULT_RATIO,
         "atRisk": at_risk,
         "pausedUntil": paused_until if pause_active(paused_until, now) else None,
+        # The pause still lets a switch away from an account at its limit.
+        "pauseAtLimit": pause_active(paused_until, now) and settings.pause_at_limit,
         "settingsMtime": settings_mtime,
         "lastSwitch": last_switch,
         "cooldownUntil": cooldown_until,
@@ -1705,6 +1707,14 @@ Defaults live in settings.json in the backup root; flags override them.
             "switches. Writes autoswitch.pausedUntil and exits"
         ),
     )
+    parser.add_argument(
+        "--at-limit",
+        action="store_true",
+        help=(
+            "With --pause: still switch away from an account at its limit "
+            "(its own limit too); only the switches before it wait"
+        ),
+    )
     pause_group.add_argument(
         "--resume",
         action="store_true",
@@ -1725,6 +1735,8 @@ Defaults live in settings.json in the backup root; flags override them.
     )
     args = parser.parse_args(argv)
 
+    if args.at_limit and args.pause is None:
+        parser.error("--at-limit goes with --pause")
     if args.pause is not None or args.resume:
         _pause_command(parser, args)
         return
@@ -1903,6 +1915,7 @@ def _pause_command(parser: argparse.ArgumentParser, args) -> None:
         _guard_root(switcher)
         root = switcher.backup_dir
         if args.resume:
+            unset_setting(root, "autoswitch.pauseAtLimit")
             if unset_setting(root, "autoswitch.pausedUntil"):
                 print(f"{accent('Auto-switch resumed')}")
             else:
@@ -1913,16 +1926,22 @@ def _pause_command(parser: argparse.ArgumentParser, args) -> None:
         except ValueError as e:
             parser.error(str(e))
         if seconds is None:
-            set_setting(root, "autoswitch.pausedUntil", "forever")
-            print(f"{accent('Auto-switch paused')} until `cswap auto --resume`")
-            return
-        until = _time.time() + seconds
-        try:
-            stamp = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(until))
-        except (OverflowError, ValueError, OSError):
-            parser.error(f"duration too long: '{args.pause}'")
-        set_setting(root, "autoswitch.pausedUntil", repr(round(until, 3)))
-        print(f"{accent('Auto-switch paused')} until {stamp}")
+            value, stamp = "forever", "`cswap auto --resume`"
+        else:
+            until = _time.time() + seconds
+            try:
+                stamp = _time.strftime("%Y-%m-%d %H:%M", _time.localtime(until))
+            except (OverflowError, ValueError, OSError):
+                parser.error(f"duration too long: '{args.pause}'")
+            value = repr(round(until, 3))
+        # Only now that nothing can be refused: a pause in force keeps its kind.
+        if args.at_limit:
+            set_setting(root, "autoswitch.pauseAtLimit", "true")
+        else:
+            unset_setting(root, "autoswitch.pauseAtLimit")
+        set_setting(root, "autoswitch.pausedUntil", value)
+        tail = " (still switches at the limit)" if args.at_limit else ""
+        print(f"{accent('Auto-switch paused')} until {stamp}{tail}")
     except ClaudeSwitchError as e:
         error(f"Error: {e}")
         sys.exit(1)

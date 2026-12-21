@@ -48,7 +48,7 @@ from tests.test_autoswitch import EngineHarness
 
 STATUS_KEYS = {
     "schemaVersion", "pid", "startedAt", "lastTickAt", "nextTickAt",
-    "outcome", "trigger", "reason", "detail", "active", "paused", "settings",
+    "outcome", "trigger", "reason", "detail", "active", "paused", "pauseAtLimit", "settings",
     "effectiveLine", "liveStore", "lineCrossed", "waitingIdle",
 }
 
@@ -308,6 +308,39 @@ class TestPauseCli:
         with pytest.raises(SystemExit):
             self._auto(["--pause", "--resume"], capsys)
 
+    def test_pause_at_limit_is_kept_with_the_pause_only(self, temp_home, capsys):
+        root = self._root(temp_home)
+        out = self._auto(["--pause", "2h", "--at-limit"], capsys)
+        assert out.rstrip().endswith("(still switches at the limit)")
+        assert load_settings(root).pause_at_limit is True
+        self._auto(["--pause", "30m"], capsys)  # a new pause without it
+        assert load_settings(root).pause_at_limit is False
+        self._auto(["--pause", "--at-limit"], capsys)
+        assert load_settings(root).paused_until == "forever"
+        self._auto(["--resume"], capsys)
+        assert load_settings(root).pause_at_limit is False
+        with pytest.raises(SystemExit):
+            self._auto(["--at-limit"], capsys)
+
+    def test_a_refused_pause_leaves_the_one_in_force(self, temp_home, capsys):
+        root = self._root(temp_home)
+        too_long = "99999999999999d"
+        self._auto(["--pause"], capsys)
+        with pytest.raises(SystemExit):
+            self._auto(["--pause", too_long, "--at-limit"], capsys)
+        assert load_settings(root).pause_at_limit is False
+        self._auto(["--pause", "--at-limit"], capsys)
+        with pytest.raises(SystemExit):
+            self._auto(["--pause", too_long], capsys)
+        assert load_settings(root).pause_at_limit is True
+
+    @pytest.mark.parametrize("raw", ["false", "no", 1, [0], None])
+    def test_only_a_real_true_lets_a_pause_switch(self, tmp_path, raw):
+        (tmp_path / "settings.json").write_text(
+            json.dumps({"autoswitch": {"pauseAtLimit": raw}})
+        )
+        assert load_settings(tmp_path).pause_at_limit is False
+
     def test_duration_units(self):
         from claude_swap.cli import _parse_pause_duration
 
@@ -330,6 +363,29 @@ class TestEnginePause:
         assert status["paused"] is True and status["reason"] == "paused"
         assert status["settings"]["pausedUntil"] == "forever"
         assert h.switcher.current_account_number() == "2"
+
+    def test_at_limit_only_an_account_that_is_out_moves(self, h):
+        root = h.switcher.backup_dir
+        set_setting(root, "autoswitch.pauseAtLimit", "true")
+        set_setting(root, "autoswitch.pausedUntil", "forever")
+        # over the switch line (95% of 90), not out: stays
+        assert h.tick_with_usage({"1": _u(10), "2": _u(95), "3": _u(0)}) \
+            is TickOutcome.NO_ACTION
+        [no] = _of(h, NoSwitchEvent)
+        assert no.reason == "paused" and no.detail.endswith("still switches at the limit")
+        status = read_status(root)
+        assert status["paused"] is True and status["pauseAtLimit"] is True
+        # at 100%: leaves, the pause stays
+        h.clock.advance(60)
+        assert h.tick_with_usage({"1": _u(10), "2": _u(100), "3": _u(0)}) \
+            is TickOutcome.SWITCHED
+        assert [e.trigger for e in _of(h, SwitchEvent)] == ["at-limit"]
+        assert load_settings(root).paused_until == "forever"
+        # and on the new account below its line nothing moves
+        h.clock.advance(600)
+        assert h.tick_with_usage({"1": _u(10), "2": _u(100), "3": _u(0)}) \
+            is TickOutcome.NO_ACTION
+        assert _of(h, NoSwitchEvent)[-1].reason == "paused"
 
     def test_resume_reaches_the_next_tick(self, h):
         root = h.switcher.backup_dir
@@ -419,7 +475,7 @@ class TestPolicyListAutoswitch:
         block = self._doc(capsys)["autoswitch"]
         assert set(block) == {
             "threshold", "weeklyThreshold", "intervalSeconds", "cooldownSeconds",
-            "hysteresisPct", "strategy", "reserveMode", "pausedUntil",
+            "hysteresisPct", "strategy", "reserveMode", "pausedUntil", "pauseAtLimit",
             "settingsMtime",
             "lastSwitch", "cooldownUntil", "nextCandidate", "excluded",
             "service", "history", "manualHoldUntil", "manualHoldSeconds",

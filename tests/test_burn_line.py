@@ -640,6 +640,10 @@ class TestUrgentPollGuards:
         h.engine._paused_until = "forever"
         h.engine._maybe_poll_urgently("1", self._entry(t0), 70, 80, 5.0, t0)
         assert self._next(h) == t0 + 10 * M
+        # a pause that still switches at the limit has to see it coming
+        h.engine._pause_at_limit = True
+        h.engine._maybe_poll_urgently("1", self._entry(t0), 90, 100, 5.0, t0)
+        assert self._next(h) == t0 + M
 
     def test_capped_per_hour(self, temp_home):
         from claude_swap import poll_policy
