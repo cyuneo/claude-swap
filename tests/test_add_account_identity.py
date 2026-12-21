@@ -718,3 +718,89 @@ def test_the_guard_receives_the_triple_THAT_WAS_READ_not_a_rebuild(
         "_get_current_identity_triple returned, or a sibling change that "
         "overwrites one of the unpacked names silently poisons it"
     )
+
+
+# Claude Code empties both tokens in place after ``invalid_grant`` (upstream
+# b4bae42). The wrapper and its metadata survive; only the tokens are gone.
+WIPED = json.dumps({"claudeAiOauth": {
+    "accessToken": "", "refreshToken": "", "expiresAt": 0}})
+WIPED_KEYS_GONE = json.dumps({"claudeAiOauth": {"expiresAt": 0}})
+
+
+@pytest.mark.parametrize("wiped", [WIPED, WIPED_KEYS_GONE],
+                         ids=["emptied", "keys-gone"])
+def test_add_refuses_a_wiped_credential(
+    temp_home: Path, mock_claude_config: Path, wiped,
+):
+    """Both tokens emptied is unusable, not unverifiable: refused, no slot."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+
+    with patch.object(s, "_read_capture_credentials", return_value=wiped), \
+         patch("claude_swap.oauth.fetch_oauth_profile") as fetch:
+        with pytest.raises(ConfigError, match="Nothing was changed"):
+            s.add_account(slot=7, assume_yes=True)
+
+    fetch.assert_not_called()
+    assert "7" not in s._get_sequence_data().get("accounts", {})
+
+
+def test_refresh_in_place_keeps_the_working_backup_over_a_wiped_credential(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """The damage upstream's report describes: refresh-in-place used to copy
+    the emptied tokens over the slot's only working refresh token."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    OWN = json.dumps({"claudeAiOauth": {
+        "accessToken": "sk-ant-oat01-MINE", "refreshToken": "rt-mine",
+        "expiresAt": 99999999999000}})
+
+    with patch.object(s, "_read_capture_credentials", return_value=OWN), \
+         patch("claude_swap.oauth.fetch_oauth_profile",
+               return_value={"uuid": "u-ax", "email": "ax@example.com",
+                             "organizationUuid": ""}):
+        s.add_account(slot=7, assume_yes=True)
+
+    with patch.object(s, "_read_capture_credentials", return_value=WIPED), \
+         patch("claude_swap.oauth.fetch_oauth_profile") as fetch:
+        with pytest.raises(ConfigError, match="no access or refresh token"):
+            s.add_account()  # slot=None -> refresh-in-place
+
+    fetch.assert_not_called()
+    stored = s._read_account_credentials("7", "ax@example.com")
+    assert "rt-mine" in stored
+
+
+def test_CONTROL_refresh_token_without_access_token_still_registers(
+    temp_home: Path, mock_claude_config: Path,
+):
+    """A surviving refresh token can revive the slot, so the guard stays advisory."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+    creds = json.dumps({"claudeAiOauth": {
+        "accessToken": "", "refreshToken": "rt-live", "expiresAt": 0}})
+
+    with patch.object(s, "_read_capture_credentials", return_value=creds), \
+         patch("claude_swap.oauth.fetch_oauth_profile") as fetch:
+        s.add_account(slot=7, assume_yes=True)
+
+    fetch.assert_not_called()
+    assert "7" in s._get_sequence_data().get("accounts", {})
+    assert "rt-live" in s._read_account_credentials("7", "ax@example.com")
+
+
+@pytest.mark.parametrize("not_an_object", ["[]", '"x"', "42"],
+                         ids=["list", "string", "number"])
+def test_add_refuses_json_that_is_not_an_object(
+    temp_home: Path, mock_claude_config: Path, not_an_object,
+):
+    """Handled in the switcher (oauth.py stays untouched): a clean refusal
+    before any write, not an AttributeError out of the credential helpers."""
+    s = _switcher(temp_home, mock_claude_config, "ax@example.com")
+
+    with patch.object(s, "_read_capture_credentials",
+                      return_value=not_an_object), \
+         patch("claude_swap.oauth.fetch_oauth_profile") as fetch:
+        with pytest.raises(ConfigError, match="Nothing was changed"):
+            s.add_account(slot=7, assume_yes=True)
+
+    fetch.assert_not_called()
+    assert "7" not in s._get_sequence_data().get("accounts", {})

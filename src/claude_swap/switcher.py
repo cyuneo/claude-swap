@@ -3777,10 +3777,43 @@ class ClaudeAccountSwitcher:
             )
             return creds
 
+        # Parsed here, not by ``oauth.extract_oauth_data``: that helper calls
+        # ``.get`` on whatever the JSON decodes to, so a store holding a
+        # JSON list or string would raise AttributeError mid-add. Such bytes
+        # are no Claude Code login at all; refuse them before any write.
+        try:
+            parsed = json.loads(creds)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        else:
+            if not isinstance(parsed, dict):
+                raise ConfigError(
+                    f"The stored credential for {email} is not a Claude Code "
+                    f"login (its JSON is not an object). Nothing was changed. "
+                    f"Log in as {email} again, then re-run."
+                )
+        oauth_data = (
+            parsed.get("claudeAiOauth") if isinstance(parsed, dict) else None
+        )
+        if not isinstance(oauth_data, dict):
+            oauth_data = None
+        if oauth_data is not None and not (
+            oauth_data.get("accessToken") or oauth_data.get("refreshToken")
+        ):
+            # Claude Code empties both tokens in place after ``invalid_grant``
+            # (the switch path's ``"wiped"``). That is provably unusable, not
+            # unverifiable: registering it, above all on refresh-in-place,
+            # would overwrite the slot's working backup with empty tokens. A
+            # surviving refresh token can still revive the login, so that
+            # shape stays on the advisory path below.
+            raise ConfigError(
+                f"The stored credential for {email} has no access or refresh "
+                f"token (Claude Code clears both after a rejected refresh). "
+                f"Nothing was changed. Log in as {email} again, then re-run."
+            )
         token = oauth.extract_access_token(creds)
         if not token:
             return unverified("no access token to resolve")
-        oauth_data = oauth.extract_oauth_data(creds)
         if oauth_data and oauth.is_oauth_token_expired(oauth_data.get("expiresAt")):
             # Unresolvable, exactly like an offline profile fetch. NOT a
             # refresh: consuming a grant retires its predecessor server-side,
