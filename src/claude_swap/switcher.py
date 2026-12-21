@@ -2752,10 +2752,26 @@ class ClaudeAccountSwitcher:
         none. None when the live store could not be read for certain: a read
         error, an unreadable Keychain, or a Keychain failure that a fallback
         file covered, whose bytes may be an older generation than the one
-        Claude Code holds. Never raises.
+        Claude Code holds. With ``CLAUDE_CONFIG_DIR`` set (a ``cswap run``
+        shell), the default profile's credentials file is asked too: that
+        login is Claude Code's as well. Never raises.
         """
         if not (oauth.extract_oauth_data(credentials) or {}).get("refreshToken"):
             return False
+        wanted = oauth.credential_fingerprint(credentials)
+        default = get_default_claude_config_home() / ".credentials.json"
+        if default != get_credentials_path():
+            try:
+                if oauth.credential_fingerprint(
+                    default.read_text(encoding="utf-8")
+                ) == wanted:
+                    return True
+            except FileNotFoundError:
+                pass
+            except AttributeError:  # JSON, but not an object: not a login
+                pass
+            except (OSError, UnicodeDecodeError):
+                return None
         try:
             live = self._read_active_credentials()
         except Exception:
@@ -2763,9 +2779,9 @@ class ClaudeAccountSwitcher:
             return None
         if live.value is None or live.keychain_unavailable or live.degraded:
             return None
-        return bool(live.value) and oauth.credential_fingerprint(
-            live.value
-        ) == oauth.credential_fingerprint(credentials)
+        return bool(live.value) and (
+            oauth.credential_fingerprint(live.value) == wanted
+        )
 
     def _retire_stash_entry(self, entry_id: str, account_num: str) -> None:
         """Drop one stash entry as housekeeping. Never fatal.
@@ -3930,6 +3946,14 @@ class ClaudeAccountSwitcher:
             parsed.get("claudeAiOauth") if isinstance(parsed, dict) else None
         )
         if not isinstance(oauth_data, dict):
+            if parsed is not None:
+                # Only MCP sign-ins, say: no Claude login to register, and
+                # one the slot already has must not be replaced with it.
+                raise ConfigError(
+                    f"The stored credential for {email} holds no Claude "
+                    f"login. Nothing was changed. Log in as {email} again, "
+                    f"then re-run."
+                )
             oauth_data = None
         if oauth_data is not None and not (
             oauth_data.get("accessToken") or oauth_data.get("refreshToken")
@@ -7555,11 +7579,15 @@ class ClaudeAccountSwitcher:
         credential, already stores this lineage, else ``"foreign"``."""
         email = data.get("accounts", {}).get(slot, {}).get("email", "")
         backup = self._read_account_credentials(slot, email)
-        if backup and (
-            backup == original_creds
-            or oauth.credential_fingerprint(backup)
-            == oauth.credential_fingerprint(original_creds)
-        ):
+        try:
+            synced = bool(backup) and (
+                backup == original_creds
+                or oauth.credential_fingerprint(backup)
+                == oauth.credential_fingerprint(original_creds)
+            )
+        except AttributeError:  # JSON, but not an object: not a login
+            synced = False
+        if synced:
             return ("foreign-synced", slot)
         return ("foreign", slot)
 
@@ -7594,6 +7622,19 @@ class ClaudeAccountSwitcher:
         """
         ids = self._login_account_ids(original_creds)
         owner = self._slot_for_login_ids(data, *ids) if ids else None
+        accounts = data.get("accounts", {})
+        if (
+            owner is not None
+            and owner != current_account
+            and not accounts.get(current_account, {}).get("uuid")
+            and not (
+                ids[1]
+                and ids[1] == accounts[owner].get("organizationUuid")
+            )
+        ):
+            # This slot records no uuid, so the login may as well be its own
+            # rotation: only an exact match names another owner.
+            owner = None
         if owner is not None and owner != current_account:
             return self._foreign_verdict(owner, original_creds, data)
         if self._probe_verdicts.get(
@@ -7733,7 +7774,11 @@ class ClaudeAccountSwitcher:
         return entry_id
 
     def _rescue_foreign_successor(
-        self, foreign_slot: str, data: dict, original_creds: str
+        self,
+        foreign_slot: str,
+        data: dict,
+        original_creds: str,
+        provenance: dict,
     ) -> bool:
         """Advance the owning slot's backup when the displaced live credential
         is its newer generation. Returns whether the backup was written.
@@ -7753,15 +7798,37 @@ class ClaudeAccountSwitcher:
         named another slot, so no collect pass could attribute it.
 
         Strictly newer and a full token pair only; equal, older, unreadable or
-        partial leaves the backup as it was. The caller has already written
-        the safety copy, so this never removes the only copy of anything.
+        partial leaves the backup as it was. So does an owner whose
+        organization is not certain: a missing one is enough to keep a login
+        out of a slot, never to write it into one. So does a session profile
+        of that slot with a generation at least as new, which this write
+        would delete. The caller has already written the safety copy.
         Called inside the switch's locks. Never raises.
         """
         try:
             live = oauth.extract_oauth_data(original_creds) or {}
             if not (live.get("accessToken") and live.get("refreshToken")):
                 return False
-            email = data.get("accounts", {}).get(foreign_slot, {}).get("email", "")
+            slot = data.get("accounts", {}).get(foreign_slot, {})
+            email = slot.get("email", "")
+            org = slot.get("organizationUuid", "") or ""
+            owner = (slot.get("uuid"), org)
+            resolved = (
+                provenance.get("resolved")
+                if provenance.get("live") == original_creds
+                else None
+            ) or {}
+            ids = self._login_account_ids(original_creds)
+            if not (
+                (resolved.get("uuid"), resolved.get("organizationUuid")) == owner
+                or (org and ids == owner)
+            ):
+                return False
+            ahead = self._session_profile_ahead(foreign_slot, email, org)
+            if ahead and float(
+                (oauth.extract_oauth_data(ahead) or {}).get("expiresAt") or 0
+            ) >= float(live.get("expiresAt") or 0):
+                return False
             backup, unreadable = self._read_account_credentials_ex(
                 foreign_slot, email
             )
@@ -8299,7 +8366,7 @@ class ClaudeAccountSwitcher:
                         provenance.get("resolved"),
                     )
                     if kind == "foreign" and self._rescue_foreign_successor(
-                        foreign_slot, data, original_creds
+                        foreign_slot, data, original_creds, provenance
                     ):
                         msg = (
                             "Credential ownership mismatch detected. The live "

@@ -7672,12 +7672,14 @@ class TestProvenanceGuard:
     @staticmethod
     def _login_with_ids(
         access: str, refresh: str, expires_at: int, account_uuid: str,
+        org_uuid: str = "",
     ) -> str:
         """A login as Claude Code stores it after a sign-in: the tokens and
         the account's uuid beside them."""
         return json.dumps({"claudeAiOauth": {
             "accessToken": access, "refreshToken": refresh,
             "expiresAt": expires_at, "accountUuid": account_uuid,
+            **({"organizationUuid": org_uuid} if org_uuid else {}),
         }})
 
     def test_login_ids_keep_another_slots_login_out_of_the_labelled_slot(
@@ -7688,6 +7690,7 @@ class TestProvenanceGuard:
         lookup answers nothing. The login's own ids name slot 3: slot 1 keeps
         its login, and slot 3's backup moves on to the newer one."""
         self._add_third_slot(sample_sequence_data)
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = "org-3"
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -7697,7 +7700,7 @@ class TestProvenanceGuard:
         creds_store[("3", "account3@example.com")] = self._oauth(
             "sk-3-old", "rt-3-old", 1_000,
         )
-        live = self._login_with_ids("sk-3-new", "rt-3-new", 2_000, "uuid-3")
+        live = self._login_with_ids("sk-3-new", "rt-3-new", 2_000, "uuid-3", "org-3")
         live_state = {"creds": live}
         patches = self._install_store_patches(
             switcher, creds_store, configs_store, live_state,
@@ -7720,6 +7723,99 @@ class TestProvenanceGuard:
         )
         activated = json.loads(live_state["creds"])["claudeAiOauth"]
         assert activated["refreshToken"] == "rt-orig-2"
+
+    @pytest.mark.parametrize("slot_org, login_org", [("", "org-b"), ("org-3", "")])
+    def test_an_uncertain_organization_never_writes_into_the_named_slot(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        slot_org, login_org,
+    ):
+        """One person's accounts in two organizations share a uuid: with one
+        side blank the login stays out of both slots, newer or not."""
+        self._add_third_slot(sample_sequence_data)
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = slot_org
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        good = self._oauth("sk-3", "rt-3-good", 1_000)
+        creds_store[("3", "account3@example.com")] = good
+        live = self._login_with_ids("sk-n", "rt-n", 2_000, "uuid-3", login_org)
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("3", "account3@example.com")] == good
+        (entry_id,) = switcher.list_unclaimed_credentials()
+        assert _read_safety_copy(switcher, entry_id) == live
+
+    def test_own_rotation_of_a_slot_without_a_uuid_stays_its_own(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+    ):
+        """Ids without an organization that fit another slot do not take the
+        login away from a labelled slot that records no uuid."""
+        self._add_third_slot(sample_sequence_data)
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = "org-3"
+        sample_sequence_data["accounts"]["1"]["uuid"] = ""
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        good = self._oauth("sk-3", "rt-3-good", 1_000)
+        creds_store[("3", "account3@example.com")] = good
+        live = self._login_with_ids("sk-1n", "rt-1n", 2_000, "uuid-3")
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        try:
+            self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert creds_store[("1", "test@example.com")] == live
+        assert creds_store[("3", "account3@example.com")] == good
+
+    @pytest.mark.parametrize("stored, ahead", [
+        ("[]", None),  # a damaged backup does not stop the switch
+        (None, 3_000),  # the slot's session profile is newer still
+    ])
+    def test_the_owners_backup_moves_on_only_past_what_it_has(
+        self, temp_home, mock_claude_config, sample_sequence_data,
+        stored, ahead,
+    ):
+        self._add_third_slot(sample_sequence_data)
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = "org-3"
+        switcher, creds_store, configs_store = self._setup_two_accounts(
+            temp_home, sample_sequence_data,
+        )
+        creds_store[("1", "test@example.com")] = self._A1_BACKUP
+        stored = stored or self._oauth("sk-3", "rt-3-old", 1_000)
+        creds_store[("3", "account3@example.com")] = stored
+        live = self._login_with_ids("sk-n", "rt-n", 2_000, "uuid-3", "org-3")
+        patches = self._install_store_patches(
+            switcher, creds_store, configs_store, {"creds": live},
+        )
+        real = switcher._session_profile_ahead
+        try:
+            with patch.object(
+                switcher, "_session_profile_ahead",
+                side_effect=lambda n, *a: (
+                    self._oauth("sk-s", "rt-s", ahead) if ahead and n == "3"
+                    else real(n, *a) if n != "3" else None
+                ),
+            ):
+                result = self._switch_to_two(switcher)
+        finally:
+            for p in patches:
+                p.stop()
+        assert result["switched"] is True
+        assert creds_store[("1", "test@example.com")] == self._A1_BACKUP
+        assert creds_store[("3", "account3@example.com")] == stored
+        assert len(switcher.list_unclaimed_credentials()) == 1
 
     def test_login_ids_alone_never_replace_the_owners_stored_login(
         self, temp_home, mock_claude_config, sample_sequence_data,
@@ -7863,6 +7959,7 @@ class TestProvenanceGuard:
         that name slot 3 it is handled as slot 3's, which lets slot 3's
         backup move on to it."""
         self._add_third_slot(sample_sequence_data)
+        sample_sequence_data["accounts"]["3"]["organizationUuid"] = "org-3"
         switcher, creds_store, configs_store = self._setup_two_accounts(
             temp_home, sample_sequence_data,
         )
@@ -7870,7 +7967,7 @@ class TestProvenanceGuard:
         creds_store[("3", "account3@example.com")] = self._oauth(
             "sk-3-old", "rt-3-old", 1_000,
         )
-        live = self._login_with_ids("sk-3-new", "rt-3-new", 2_000, "uuid-3")
+        live = self._login_with_ids("sk-3-new", "rt-3-new", 2_000, "uuid-3", "org-3")
         switcher._probe_verdicts[
             switcher._lineage_key(
                 "1", "test@example.com", oauth.credential_fingerprint(live),
@@ -11044,6 +11141,30 @@ class TestConsumeGate:
         assert result.credentials is None
         assert result.consumed_fp == oauth.credential_fingerprint(self._OLD)
         assert s._read_account_credentials("1", "test@example.com") == self._OLD
+
+    def test_gate_leaves_the_default_login_alone_from_a_session_shell(
+        self, temp_home: Path, sample_sequence_data: dict, monkeypatch
+    ):
+        """In a `cswap run` shell CLAUDE_CONFIG_DIR names the session's
+        profile; the default profile's login is Claude Code's all the same."""
+        s = self._switcher(sample_sequence_data)
+        s._write_account_credentials("1", "test@example.com", self._OLD)
+        default = temp_home / ".claude" / ".credentials.json"
+        default.parent.mkdir(exist_ok=True)
+        default.write_text(self._OLD)
+        profile = temp_home / "session-profile"
+        profile.mkdir()
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(profile))
+
+        with patch("claude_swap.oauth.try_refresh_oauth_credentials") as post:
+            result = s.consume_backup_grant("1", "test@example.com", self._OLD)
+        post.assert_not_called()
+        assert result.error == "live-login"
+
+        default.write_text("[]")
+        assert s._live_login_holds(self._OLD) is False
+        default.unlink()
+        assert s._live_login_holds(self._OLD) is False
 
     def test_gate_refreshes_when_the_live_login_is_another_grant(
         self, temp_home: Path, sample_sequence_data: dict

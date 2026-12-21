@@ -787,17 +787,17 @@ def test_CONTROL_refresh_token_without_access_token_still_registers(
     assert "rt-live" in s._read_account_credentials("7", "ax@example.com")
 
 
-@pytest.mark.parametrize("not_an_object", ["[]", '"x"', "42"],
-                         ids=["list", "string", "number"])
-def test_add_refuses_json_that_is_not_an_object(
-    temp_home: Path, mock_claude_config: Path, not_an_object,
+@pytest.mark.parametrize("stored", ["[]", '"x"', "42", '{"mcpOAuth": {}}'],
+                         ids=["list", "string", "number", "no-claude-login"])
+def test_add_refuses_json_that_holds_no_login(
+    temp_home: Path, mock_claude_config: Path, stored,
 ):
     """Handled in the switcher (oauth.py stays untouched): a clean refusal
     before any write, not an AttributeError out of the credential helpers."""
     s = _switcher(temp_home, mock_claude_config, "ax@example.com")
 
     with patch.object(s, "_read_capture_credentials",
-                      return_value=not_an_object), \
+                      return_value=stored), \
          patch("claude_swap.oauth.fetch_oauth_profile") as fetch:
         with pytest.raises(ConfigError, match="Nothing was changed"):
             s.add_account(slot=7, assume_yes=True)
