@@ -229,6 +229,19 @@ HORIZON_HEADROOM_RATIO = 2.0
 # whichever account we happen to hold.
 SPENT_HEADROOM_PCT = 3.0
 
+# An escape (at-limit, policy-limit, failover) lands where there is room to
+# work. Ranked on the strategy's key alone, consume-first took the account
+# whose week resets first even with 1% of its 5h window left, and had to
+# leave it again minutes later (12-21 11:48 #3->#1, 11:50 #1->#4). Accounts
+# with at least this much headroom go first; below it only when none has.
+ESCAPE_ROOM_PCT = 5.0
+_ESCAPE_TRIGGERS = ("at-limit", "policy-limit", "failover")
+
+
+def escape_room_tier(headroom: float) -> int:
+    """0 for an escape target with room to work, 1 for one nearly spent."""
+    return 0 if headroom >= ESCAPE_ROOM_PCT else 1
+
 
 def _recovery_is_useful(
     candidate_recovery_ts: float,
@@ -1002,16 +1015,27 @@ def escape_candidate(
     candidates: Sequence[str],
     statuses: Mapping[str, AccountPolicyStatus],
     headroom: Mapping[str, float | None],
+    *,
+    sort_key: Callable[[str], tuple] | None = None,
 ) -> tuple[str | None, int | None, list[list[str]]]:
     """Where an escape (policy-limit, at-limit, failover) would land now.
 
     The engine's own pieces with an escape's settings: ``candidate_tiers``
-    with every tier (reserve included), then, group by group, the account
-    with the most headroom (h > 0, unknown skipped; ties keep sequence
-    order) — escapes skip the hysteresis and no-return gates. Read-only:
-    ``cswap policy list`` reports it as ``nextCandidate``. Returns
-    ``(number, tier index, tiers)``; number is None when nothing qualifies.
+    with every tier (reserve included), then, group by group, an account
+    with room to work first (``escape_room_tier``), then the strategy's key
+    (``sort_key``: consume-first's soonest weekly reset; default the most
+    headroom). h > 0, unknown skipped; ties keep sequence order — escapes
+    skip the hysteresis and no-return gates. Read-only: ``cswap policy
+    list`` reports it as ``nextCandidate``. Returns ``(number, tier index,
+    tiers)``; number is None when nothing qualifies.
     """
+    def key(n: str) -> tuple:
+        h = headroom[n]
+        return (
+            escape_room_tier(h),
+            *(sort_key(n) if sort_key is not None else (-h,)),
+        )
+
     tiers = candidate_tiers(candidates, statuses, include_reserve=True)
     for index, tier in enumerate(tiers):
         usable = [
@@ -1019,7 +1043,7 @@ def escape_candidate(
             if (h := headroom.get(n)) is not None and h > 0
         ]
         if usable:
-            return max(usable, key=lambda n: headroom[n]), index, tiers
+            return min(usable, key=key), index, tiers
     return None, None, tiers
 
 
@@ -1224,6 +1248,9 @@ class AutoSwitchEngine:
         self._paused_until: float | str | None = None
         # The pause lets limit escapes through (autoswitch.pauseAtLimit).
         self._pause_at_limit = False
+        # This tick's failover is for an account known to be at the wall
+        # (``_kept_at_wall``), not for usage that is merely unreadable.
+        self._failover_at_wall = False
         self._in_loop = False
         # Account records that disagree over the shared credential file
         # (switcher._config_split), checked once per real tick.
@@ -1324,13 +1351,20 @@ class AutoSwitchEngine:
         creds = self.switcher.read_account_credentials(number, email)
         fingerprint = _refresh_fingerprint(creds) if creds else None
 
+        record = self._slot_record(number)
+
         def add(state: dict) -> None:
-            state.setdefault("quarantine", {})[number] = {
+            entry = {
                 "email": email,
                 "reason": reason,
                 "at": _now_iso(),
                 "refreshTokenFingerprint": fingerprint,
             }
+            if record is not None:
+                # What a re-add rewrites: an identity-conflict is released
+                # when this changes, not when the login merely rotates.
+                entry["slotRecord"] = record
+            state.setdefault("quarantine", {})[number] = entry
 
         self._mutate_state(add)
         self._emit(QuarantineEvent(number=number, email=email, reason=reason))
@@ -1341,12 +1375,22 @@ class AutoSwitchEngine:
         A changed refresh-token fingerprint (or a removed/re-added slot) means
         the user re-logged in and re-captured the account — the dead lineage
         is gone, so it re-enters rotation.
+
+        Not for an identity-conflict: an ordinary refresh of the idle slot
+        changes the fingerprint too, and the login still belongs to the
+        other account. That one is released when the slot's record was
+        rewritten (a re-add: uuid, org or the time it was added), or when the
+        token endpoint names the slot's own account (``_slot_identity``).
+        Anything else keeps it, and the check runs once per new login.
         """
         quarantine = state.get("quarantine")
         if not isinstance(quarantine, dict) or not quarantine:
             return state
         to_release: list[tuple[str, str, str]] = []
+        rechecked: dict[str, str | None] = {}
         for number, entry in quarantine.items():
+            if not isinstance(entry, dict):
+                continue
             email_now = self.switcher.account_email(number)
             if not email_now or email_now != entry.get("email"):
                 to_release.append(
@@ -1355,9 +1399,25 @@ class AutoSwitchEngine:
                 continue
             creds = self.switcher.read_account_credentials(number, email_now)
             fingerprint = _refresh_fingerprint(creds) if creds else None
-            if fingerprint != entry.get("refreshTokenFingerprint"):
+            if fingerprint == entry.get("refreshTokenFingerprint"):
+                continue
+            if entry.get("reason") != "identity-conflict":
                 to_release.append((number, email_now, "credentials-replaced"))
-        if not to_release:
+                continue
+            stored = entry.get("slotRecord")
+            record = self._slot_record(number)
+            if isinstance(stored, dict) and record is not None and record != stored:
+                to_release.append((number, email_now, "account-readded"))
+                continue
+            verdict = self._slot_identity(number, email_now, creds)
+            if verdict == "match":
+                to_release.append((number, email_now, "identity-verified"))
+                continue
+            # Still the other account, or not provable: keep it, and wait for
+            # the next new login before asking again.
+            creds = self.switcher.read_account_credentials(number, email_now)
+            rechecked[number] = _refresh_fingerprint(creds) if creds else None
+        if not to_release and not rechecked:
             return state
 
         def drop(s: dict) -> None:
@@ -1365,11 +1425,60 @@ class AutoSwitchEngine:
             if isinstance(q, dict):
                 for number, _, _ in to_release:
                     q.pop(number, None)
+                for number, fp in rechecked.items():
+                    if isinstance(q.get(number), dict):
+                        q[number]["refreshTokenFingerprint"] = fp
 
         state = self._mutate_state(drop)
         for number, email, reason in to_release:
             self._emit(UnquarantineEvent(number=number, email=email, reason=reason))
         return state
+
+    def _slot_record(self, number: str) -> dict | None:
+        """The parts of a slot's record a re-add rewrites (uuid, org, when it
+        was added); None when sequence.json cannot be read."""
+        try:
+            data = json.loads(
+                self.switcher.sequence_file.read_text(encoding="utf-8")
+            )
+        except (OSError, ValueError):
+            return None
+        accounts = data.get("accounts") if isinstance(data, dict) else None
+        acct = accounts.get(str(number)) if isinstance(accounts, dict) else None
+        if not isinstance(acct, dict):
+            return None
+        return {
+            key: acct.get(key) or ""
+            for key in ("uuid", "organizationUuid", "added")
+        }
+
+    def _slot_identity(self, number: str, email: str, creds: str | None) -> str:
+        """Who a quarantined slot's stored login is, asked of the token
+        endpoint through the consume gate (the identity it returns with a
+        refresh): ``"match"`` only when it names the slot's own account uuid
+        (and no other org); ``"conflict"`` when it names another;
+        ``"unknown"`` when the check cannot run or the answer carries no
+        identity. Nothing is written to the slot's record."""
+        if not creds or self.switcher.account_kind_for(number) == "api_key":
+            return "unknown"
+        if self.switcher.live_session_pids_for(number, email):
+            return "unknown"  # a `cswap run` session owns this login
+        outcome = self.switcher.consume_backup_grant(number, email, creds)
+        if outcome.error is not None or not outcome.credentials:
+            return "unknown"
+        ta = outcome.token_account
+        ta_uuid = ta.get("uuid") if isinstance(ta, dict) else None
+        if not isinstance(ta_uuid, str) or not ta_uuid.strip():
+            return "unknown"
+        slot = self.switcher.account_identity(number)
+        ta_org = ta.get("organizationUuid")
+        if isinstance(ta_org, str) and ta_org and slot["organizationUuid"] and (
+            ta_org != slot["organizationUuid"]
+        ):
+            return "conflict"
+        if not slot["uuid"]:
+            return "unknown"
+        return "match" if slot["uuid"] == ta_uuid.strip() else "conflict"
 
     # -- freshening -----------------------------------------------------------
 
@@ -2490,15 +2599,22 @@ class AutoSwitchEngine:
         return projected
 
     def _stays_unread(
-        self, current: str, entry: object, settings: AutoSwitchSettings
+        self,
+        current: str,
+        entry: object,
+        settings: AutoSwitchSettings,
+        *,
+        at_wall: bool = False,
     ) -> bool:
         """Unreadable usage is no limit reached: under a pause of any kind
         it moves nothing (``--at-limit`` promises a move at the limit only),
         and a setup-token, whose usage nothing can poll, stays through the
-        hold after the user's own switch to it. Says so and returns True;
-        False when the failover count goes on. Not when the account is known
-        to be at the wall (``_kept_at_wall`` filled the count)."""
-        if self._unhealthy_ticks >= settings.unhealthy_ticks:
+        hold after the user's own switch to it. Says so, clears the failover
+        count and returns True; False when the count goes on. Not when the
+        account is known to be at the wall (``at_wall``, from
+        ``_kept_at_wall``). The count itself says nothing about that: it
+        stays full after failovers that found no target, and is stored."""
+        if at_wall:
             return False
         if self._paused_until is not None:
             self._unhealthy_ticks = 0
@@ -3027,6 +3143,7 @@ class AutoSwitchEngine:
             else:
                 trigger = "proactive"
         else:
+            at_wall = False
             if usage.get(current) == USAGE_TOKEN_EXPIRED:
                 # Expired and the refresh could not complete this pass (lock
                 # contention, unattributable lineage, failed persist, or the
@@ -3093,7 +3210,9 @@ class AutoSwitchEngine:
                 if at_wall:
                     # Known to burn, not just unreadable: no ticks to count.
                     self._unhealthy_ticks = settings.unhealthy_ticks
-            if self._stays_unread(current, entries.get(current), settings):
+            if self._stays_unread(
+                current, entries.get(current), settings, at_wall=at_wall
+            ):
                 return TickOutcome.NO_ACTION
             self._unhealthy_ticks += 1
             if self._unhealthy_ticks < settings.unhealthy_ticks:
@@ -3108,10 +3227,11 @@ class AutoSwitchEngine:
                 )
                 return TickOutcome.NO_ACTION
             trigger = "failover"
+            self._failover_at_wall = at_wall
 
         # An escape is judged on real numbers from here on: the active account
         # is really out, so what a target would burn must not hide real room.
-        escaping = trigger in ("at-limit", "policy-limit", "failover")
+        escaping = trigger in _ESCAPE_TRIGGERS
         if self._paused_until is not None and not escaping:
             # Paused with autoswitch.pauseAtLimit: only an account that is out
             # moves.
@@ -4481,6 +4601,8 @@ class AutoSwitchEngine:
                 key = (reset_ts if reset_ts is not None else float("inf"), -lh)
             else:
                 key = (-lh,)
+            if trigger in _ESCAPE_TRIGGERS:
+                key = (escape_room_tier(h), *key)
             qualifying.append((key, num))
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
         qualifying = qualifying or fallback
@@ -4706,10 +4828,16 @@ class AutoSwitchEngine:
             # trigger; the next tick decides again).
             held = self.switcher.current_account_number()
             if self._tick_current is not _UNSET and held != self._tick_current:
+                self._emit_active_changed(
+                    f"active account changed to #{held} during this tick"
+                )
+                return TickOutcome.NO_ACTION
+            # A pause set since the tick read it (`cswap auto --pause` while
+            # this tick ranked and freshened) stops what it would have.
+            if self._pause_blocks(trigger, held):
                 self._emit(
                     NoSwitchEvent(
-                        reason="active-changed",
-                        detail=f"active account changed to #{held} during this tick",
+                        reason="paused", detail=_pause_detail(self._paused_until)
                     )
                 )
                 return TickOutcome.NO_ACTION
@@ -4727,12 +4855,21 @@ class AutoSwitchEngine:
             # The switcher's switch path records the history line and starts
             # onSwitchCommand (once) with this trigger and this tick's
             # command — the engine never runs the hook itself.
+            # expected_from: a manual switch landing while switch_to reads
+            # the target is checked again under the account lock, so this
+            # switch does not undo it (the switcher skips, "active-changed").
             result = self.switcher.switch_to(
                 number,
                 json_output=True,
                 trigger=trigger,
                 on_switch_command=self.settings.on_switch_command,
+                expected_from=str(held) if held else None,
             )
+            if result and result.get("reason") == "active-changed":
+                # The user's own switch is the newest now: its hold applies
+                # from the next tick.
+                self._emit_active_changed(result.get("message", ""))
+                return TickOutcome.NO_ACTION
             if not result or not result.get("switched"):
                 self._emit(
                     NoSwitchEvent(
@@ -4781,6 +4918,26 @@ class AutoSwitchEngine:
         return TickOutcome.SWITCHED
 
     # -- helpers --------------------------------------------------------------
+
+    def _emit_active_changed(self, detail: str) -> None:
+        self._emit(NoSwitchEvent(reason="active-changed", detail=detail))
+
+    def _pause_blocks(self, trigger: str, current: str | None) -> bool:
+        """The pause as in force now (settings.json read again), and whether
+        it stops ``trigger``: a full pause stops everything; one that still
+        switches at the limit lets through only a limit escape, not a
+        failover for usage that is merely unreadable, and nothing off an API
+        key (it has no limit to reach)."""
+        self._paused_until = self._current_pause()
+        if self._paused_until is None:
+            return False
+        if not self._pause_at_limit or trigger not in _ESCAPE_TRIGGERS:
+            return True
+        if trigger == "failover" and not self._failover_at_wall:
+            return True
+        return bool(current) and (
+            self.switcher.account_kind_for(current) == "api_key"
+        )
 
     def _binding(
         self, value: dict | str | None, settings: AutoSwitchSettings, line: float

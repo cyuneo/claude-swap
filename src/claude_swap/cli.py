@@ -716,6 +716,7 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
     from claude_swap.autoswitch import (
         STATE_FILENAME,
         _headroom_by_account,
+        _seven_day_reset_ts,
         effective_policy_table,
         escape_candidate,
     )
@@ -1018,7 +1019,34 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
          if a.number in candidates},
         models,
     )
-    target, tier_index, tiers = escape_candidate(candidates, statuses, headroom)
+    # The engine's escape ranks on its strategy's key: under consume-first
+    # the soonest weekly reset (at-risk accounts first with window
+    # capacity), after the room tier escape_candidate applies itself.
+    strategy = settings.strategy
+    if service is not None and not service["stale"]:
+        running = (service.get("settings") or {}).get("strategy")
+        if running in ("best", "consume-first"):
+            strategy = running
+    sort_key = None
+    if strategy == "consume-first":
+        decision = {
+            a.number: a.usage.decision_value() for a in snapshot.accounts
+        }
+
+        def sort_key(num: str) -> tuple:
+            reset7 = _seven_day_reset_ts(decision.get(num), now)
+            if window_capacity:
+                return wcap.capacity_sort_key(
+                    capacities.get(num), reset7, headroom[num]
+                )
+            return (
+                reset7 if reset7 is not None else float("inf"),
+                -headroom[num],
+            )
+
+    target, tier_index, tiers = escape_candidate(
+        candidates, statuses, headroom, sort_key=sort_key
+    )
     in_tiers = {n for tier in tiers for n in tier}
     eligible: list[str] = []
     for num in candidates:
@@ -1051,7 +1079,12 @@ def _policy_view(switcher: ClaudeAccountSwitcher) -> tuple[list[dict], dict]:
         st = statuses[target]
         why = [
             "only eligible account" if not eligible
-            else f"most headroom in group {tier_index + 1} of {len(tiers)}"
+            else (
+                "soonest weekly reset"
+                if strategy == "consume-first"
+                else "most headroom"
+            )
+            + f" in group {tier_index + 1} of {len(tiers)}"
         ]
         if st.scheduled_now:
             why.append("inside its schedule window")
