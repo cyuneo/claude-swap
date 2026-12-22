@@ -88,7 +88,10 @@ class TestMoveAccount:
         monkeypatch.setattr("claude_swap.switcher.FileLock", SpyLock)
         switcher.move_account("2", "5")
 
-        assert entered == [switcher.lock_file]
+        # The two slots' consume locks come first (a refresh in flight
+        # finishes before the move), then the account lock, once.
+        consume = [switcher.credentials_dir / f".consume-{n}.lock" for n in ("2", "5")]
+        assert entered == consume + [switcher.lock_file]
 
     def test_relocate_rechecks_target(
         self, temp_home: Path, sample_sequence_data: dict
@@ -125,7 +128,8 @@ class TestMoveAccount:
         num_src, num_target, swapped = switcher.move_account("1", "2")
 
         assert (num_src, num_target, swapped) == ("1", "2", True)
-        assert entered == [switcher.lock_file]
+        consume = [switcher.credentials_dir / f".consume-{n}.lock" for n in ("1", "2")]
+        assert entered == consume + [switcher.lock_file]
 
     def test_move_unbacked_account_clears_stale_target_key(
         self, temp_home: Path, sample_sequence_data: dict
@@ -205,7 +209,11 @@ class TestMoveAccount:
 
         switcher.credentials_dir.chmod(0o000)
         try:
-            with pytest.raises(ConfigError, match="could not be read"):
+            # The slots' refresh locks live in the same directory, so taking
+            # them is now what fails first; nothing is changed either way.
+            with pytest.raises(
+                ConfigError, match="could not be read|refresh lock"
+            ):
                 switcher.move_account("2", "5")
         finally:
             switcher.credentials_dir.chmod(0o700)

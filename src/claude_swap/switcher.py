@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import json
 import logging
@@ -175,6 +176,13 @@ _FETCH_STAGGER_S = 0.25
 # the active-account refresh runs under locks others wait 10 s for and keeps
 # its 6 s.
 GATE_REFRESH_TIMEOUT_S = 30.0
+
+# How long a switch, swap or move waits for a slot's consume lock: the gate
+# holds it across the refresh POST of an idle account, and a switch that
+# activated the slot meanwhile would activate the generation being spent.
+# Longer than the FileLock default because the POST may take a while; past
+# it the operation refuses and nothing is changed.
+CONSUME_WAIT_S = 15.0
 
 # Show a "· Xm ago" age note on displayed usage older than this. Inside the
 # serve TTL the data is current by design (that is the polling cadence), so
@@ -413,6 +421,29 @@ def _sweep_legacy_keyring(usernames: list[str], removed_items: list[str]) -> Non
 
 
 
+
+
+class ActiveAccountChanged(SwitchError):
+    """A switch given ``expected_from`` found another account active.
+
+    Raised inside ``_perform_switch_inner`` under the account lock, before
+    anything is written; ``switch_to`` turns it into a no-op result with
+    ``reason: "active-changed"``. ``expected`` is the slot the caller named,
+    ``actual`` the active slot found (None for an unmanaged or absent live
+    login), ``actual_ref`` its ``account_ref`` (None when nothing is live).
+    """
+
+    def __init__(
+        self, expected: str, actual: str | None, actual_ref: dict | None
+    ) -> None:
+        self.expected = expected
+        self.actual = actual
+        self.actual_ref = actual_ref
+        now = f"Account-{actual}" if actual else "another login"
+        super().__init__(
+            f"Not switched: the active account is now {now}, not "
+            f"Account-{expected} as expected"
+        )
 
 
 class ClaudeAccountSwitcher:
@@ -1096,23 +1127,26 @@ class ClaudeAccountSwitcher:
             raise ValidationError(str(e)) from e
 
         self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
-        if not account_num:
-            raise AccountNotFoundError(
-                f"No account found with identifier: {identifier}"
-            )
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
+        # Read-modify-write under the account lock, so a concurrent roster
+        # write is never undone by a stale copy.
+        with FileLock(self.lock_file):
+            account_num = self._resolve_account_identifier(identifier)
+            if not account_num:
+                raise AccountNotFoundError(
+                    f"No account found with identifier: {identifier}"
+                )
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
 
-        conflict = self._alias_in_use(normalized, exclude_num=account_num)
-        if conflict is not None:
-            raise ConfigError(f"Alias '{normalized}' is already used by account {conflict}")
+            conflict = self._alias_in_use(normalized, exclude_num=account_num)
+            if conflict is not None:
+                raise ConfigError(f"Alias '{normalized}' is already used by account {conflict}")
 
-        record["alias"] = normalized
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+            record["alias"] = normalized
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
         return account_num, normalized
 
     def unset_alias(self, identifier: str) -> str:
@@ -1127,20 +1161,21 @@ class ClaudeAccountSwitcher:
         """
         self._refuse_session_shell()
         self._get_sequence_data_migrated()
-        account_num = self._resolve_account_identifier(identifier)
-        if not account_num:
-            raise AccountNotFoundError(
-                f"No account found with identifier: {identifier}"
-            )
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
+        with FileLock(self.lock_file):  # see set_alias
+            account_num = self._resolve_account_identifier(identifier)
+            if not account_num:
+                raise AccountNotFoundError(
+                    f"No account found with identifier: {identifier}"
+                )
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
 
-        if "alias" in record:
-            del record["alias"]
-            data["lastUpdated"] = get_timestamp()
-            self._write_json(self.sequence_file, data)
+            if "alias" in record:
+                del record["alias"]
+                data["lastUpdated"] = get_timestamp()
+                self._write_json(self.sequence_file, data)
         return account_num
 
     def list_aliases(self) -> list[tuple[str, str, str]]:
@@ -1186,9 +1221,36 @@ class ClaudeAccountSwitcher:
         # resolve-validate-mutate sequence — a concurrent switch or usage-
         # refresh persist (which take the same lock) can never interleave
         # with the relocation.
+        #
+        # Both slots' consume locks are held first (the gate's order): a
+        # background refresh of either slot finishes and persists its
+        # successor under the slot number it started with, instead of
+        # writing it to a slot the account just left. The numbers are
+        # resolved before the locks, and must still resolve the same under
+        # them.
         self._refuse_session_shell()
-        with FileLock(self.lock_file):
-            return self._swap_accounts_locked(first, second)
+        held = {
+            n for n in (
+                self._resolve_account_identifier(first),
+                self._resolve_account_identifier(second),
+            ) if n
+        }
+        with (
+            self._hold_consume_locks(held, ConfigError),
+            FileLock(self.lock_file),
+        ):
+            return self._swap_accounts_locked(first, second, consume_held=held)
+
+    @staticmethod
+    def _require_consume_held(held: set[str] | None, *nums: str) -> None:
+        """Refuse when a slot resolved under the account lock is not one
+        whose consume lock the caller took before it (a concurrent swap/move
+        renumbered the accounts in between). Nothing has been changed."""
+        if held is not None and not set(nums) <= held:
+            raise ConfigError(
+                "The account numbers changed while waiting for a refresh to "
+                "finish; nothing was changed. Run the command again."
+            )
 
     def _read_backup_or_abort(self, account_num: str, email: str) -> str:
         """Backup read for swap/move's pre-mutation snapshot; raises on an
@@ -1207,8 +1269,11 @@ class ClaudeAccountSwitcher:
             )
         return creds
 
-    def _swap_accounts_locked(self, first: str, second: str) -> tuple[str, str]:
-        """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``.
+    def _swap_accounts_locked(
+        self, first: str, second: str, *, consume_held: set[str] | None = None
+    ) -> tuple[str, str]:
+        """Body of :meth:`swap_accounts`; the caller holds ``self.lock_file``
+        and the consume locks of the slots in ``consume_held``.
 
         Split out so ``move_account`` can resolve identifiers and dispatch
         inside one lock acquisition (FileLock is non-reentrant): a slot
@@ -1225,6 +1290,7 @@ class ClaudeAccountSwitcher:
             raise AccountNotFoundError(f"No account found with identifier: {second}")
         if num_a == num_b:
             raise ValidationError("Cannot swap an account with itself")
+        self._require_consume_held(consume_held, num_a, num_b)
 
         data = self._get_sequence_data() or {}
         record_a = data.get("accounts", {}).get(num_a)
@@ -1628,8 +1694,16 @@ class ClaudeAccountSwitcher:
         # Resolution and dispatch happen inside the same lock acquisition as
         # the mutation (via the *_locked helpers — FileLock is non-reentrant):
         # a slot number resolved outside the lock could be renumbered by a
-        # concurrent swap/move and end up moving the wrong account.
-        with FileLock(self.lock_file):
+        # concurrent swap/move and end up moving the wrong account. The
+        # consume locks of the source and target slots come first, as in
+        # swap_accounts.
+        held = {
+            n for n in (self._resolve_account_identifier(account), target) if n
+        }
+        with (
+            self._hold_consume_locks(held, ConfigError),
+            FileLock(self.lock_file),
+        ):
             self._get_sequence_data_migrated()
 
             num_src = self._resolve_account_identifier(account)
@@ -1637,6 +1711,7 @@ class ClaudeAccountSwitcher:
                 raise AccountNotFoundError(
                     f"No account found with identifier: {account}"
                 )
+            self._require_consume_held(held, num_src, target)
 
             data = self._get_sequence_data() or {}
             if not data.get("accounts", {}).get(num_src):
@@ -1660,7 +1735,7 @@ class ClaudeAccountSwitcher:
 
             if data.get("accounts", {}).get(target):
                 # Occupied target: trade places, exactly `swap num_src target`.
-                self._swap_accounts_locked(num_src, target)
+                self._swap_accounts_locked(num_src, target, consume_held=held)
                 return num_src, target, True
 
             self._relocate_locked(num_src, target)
@@ -2113,27 +2188,32 @@ class ClaudeAccountSwitcher:
         # order matters only in that both checks precede the single write.
         normalized = None if threshold is None else normalize_account_threshold(threshold)
 
-        account_num, email, data, record = self._resolve_for_policy_write(identifier)
+        # Read-modify-write under the account lock, so a concurrent roster
+        # write is never undone by a stale copy.
+        with FileLock(self.lock_file):
+            account_num, email, data, record = self._resolve_for_policy_write(
+                identifier
+            )
 
-        current = record.get("threshold")
-        if normalized is None and "threshold" not in record:
-            print(dimmed(
-                f"Account-{account_num} ({email}) has no threshold override "
-                f"— already using the global default."
-            ))
-            return
-        if normalized is not None and current == normalized:
-            print(dimmed(
-                f"Account-{account_num} ({email}) is already at {normalized:g}%."
-            ))
-            return
+            current = record.get("threshold")
+            if normalized is None and "threshold" not in record:
+                print(dimmed(
+                    f"Account-{account_num} ({email}) has no threshold override "
+                    f"— already using the global default."
+                ))
+                return
+            if normalized is not None and current == normalized:
+                print(dimmed(
+                    f"Account-{account_num} ({email}) is already at {normalized:g}%."
+                ))
+                return
 
-        if normalized is None:
-            record.pop("threshold", None)
-        else:
-            record["threshold"] = normalized
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+            if normalized is None:
+                record.pop("threshold", None)
+            else:
+                record["threshold"] = normalized
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
 
         if normalized is None:
             self._logger.info(f"Cleared threshold for account {account_num}: {email}")
@@ -2163,25 +2243,28 @@ class ClaudeAccountSwitcher:
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
 
-        # resolve_account migrates org fields and hard-errors on ambiguity.
-        account_num, email, _ = self.resolve_account(identifier)
-
-        data = self._get_sequence_data() or {}
-        record = data.get("accounts", {}).get(account_num)
-        if not record:
-            raise AccountNotFoundError(f"Account-{account_num} does not exist")
-
         verb = "disabled" if disabled else "enabled"
-        if bool(record.get("disabled")) == disabled:
-            print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
-            return
+        # Read-modify-write under the account lock, so a concurrent roster
+        # write is never undone by a stale copy.
+        with FileLock(self.lock_file):
+            # resolve_account migrates org fields and hard-errors on ambiguity.
+            account_num, email, _ = self.resolve_account(identifier)
 
-        if disabled:
-            record["disabled"] = True
-        else:
-            record.pop("disabled", None)
-        data["lastUpdated"] = get_timestamp()
-        self._write_json(self.sequence_file, data)
+            data = self._get_sequence_data() or {}
+            record = data.get("accounts", {}).get(account_num)
+            if not record:
+                raise AccountNotFoundError(f"Account-{account_num} does not exist")
+
+            if bool(record.get("disabled")) == disabled:
+                print(dimmed(f"Account-{account_num} ({email}) is already {verb}."))
+                return
+
+            if disabled:
+                record["disabled"] = True
+            else:
+                record.pop("disabled", None)
+            data["lastUpdated"] = get_timestamp()
+            self._write_json(self.sequence_file, data)
         self._logger.info(f"{verb.capitalize()} account {account_num}: {email}")
 
         print(f"{accent(verb.capitalize())} Account-{account_num} ({email}).")
@@ -2295,6 +2378,40 @@ class ClaudeAccountSwitcher:
                 acct["uuid"] = uuid
                 data["lastUpdated"] = get_timestamp()
                 self._write_json(self.sequence_file, data)
+
+    @contextlib.contextmanager
+    def _hold_consume_locks(self, account_nums, error_cls=SwitchError):
+        """Hold the consume locks of ``account_nums`` (gate order: before
+        ``self.lock_file``, which the caller must not hold yet).
+
+        The gate keeps a slot's consume lock across the refresh POST of an
+        idle account. A switch that activates the slot, or a swap/move that
+        renumbers it, while the POST is out activates the spent generation or
+        leaves the successor keyed to a slot number the account no longer
+        has. Waiting here lets the POST finish and persist first. Locks are
+        taken in slot order so two callers never wait on each other; past
+        ``CONSUME_WAIT_S`` this raises ``error_cls`` and nothing is changed.
+        """
+        with contextlib.ExitStack() as stack:
+            for num in sorted({str(n) for n in account_nums if n}, key=int):
+                lock = FileLock(self.credentials_dir / f".consume-{num}.lock")
+                lock.timeout = CONSUME_WAIT_S
+                try:
+                    stack.enter_context(lock)
+                except LockError:
+                    raise error_cls(
+                        f"Account-{num}'s stored login is being refreshed "
+                        "by another cswap process right now; nothing was "
+                        "changed. Try again in a moment."
+                    ) from None
+                except OSError as e:
+                    # The lock file cannot even be opened (an unreadable
+                    # credentials directory): fail closed, nothing changed.
+                    raise error_cls(
+                        f"Could not take Account-{num}'s refresh lock ({e}); "
+                        "nothing was changed."
+                    ) from e
+            yield
 
     def consume_backup_grant(
         self, account_num: str, email: str, snapshot: str
@@ -2743,6 +2860,36 @@ class ClaudeAccountSwitcher:
         return oauth.RefreshOutcome(
             outcome_creds, None, result.token_account, consumed_fp
         )
+
+    @staticmethod
+    def _live_older_than_backup(live: str, backup: str) -> bool:
+        """Whether ``live`` is a different lineage than ``backup`` and its
+        access token expires before the backup's.
+
+        Access tokens are issued with a fixed lifetime, so the earlier
+        ``expiresAt`` is the earlier generation. False when either side has
+        no numeric ``expiresAt`` (setup-tokens, API keys, unreadable bytes):
+        nothing can be said, and callers keep their ordinary behaviour.
+        """
+        if not live or not backup:
+            return False
+        try:
+            live_oauth = oauth.extract_oauth_data(live) or {}
+            backup_oauth = oauth.extract_oauth_data(backup) or {}
+        except AttributeError:  # JSON, but not an object
+            return False
+        live_exp = live_oauth.get("expiresAt")
+        backup_exp = backup_oauth.get("expiresAt")
+        if not all(
+            isinstance(v, (int, float)) and not isinstance(v, bool)
+            for v in (live_exp, backup_exp)
+        ):
+            return False
+        if oauth.credential_fingerprint(live) == oauth.credential_fingerprint(
+            backup
+        ):
+            return False
+        return live_exp < backup_exp
 
     def _live_login_holds(self, credentials: str) -> bool | None:
         """Whether the live store holds the refresh token in ``credentials``.
@@ -4768,15 +4915,34 @@ class ClaudeAccountSwitcher:
                 print(dimmed("Cancelled"))
                 return
 
-        # Remove backup files
-        self._delete_account_files(account_num, email)
+        # Re-read under the account lock: the roster read above may be as old
+        # as the confirmation prompt, and writing it back would undo every
+        # change made meanwhile (a switch, a swap, another setter). Only the
+        # delete is applied, and only if the slot still holds the account the
+        # user confirmed.
+        with FileLock(self.lock_file):
+            data = self._get_sequence_data() or {}
+            now_info = data.get("accounts", {}).get(account_num)
+            if not now_info or (
+                now_info.get("email"),
+                now_info.get("organizationUuid", "") or "",
+            ) != (email, account_info.get("organizationUuid", "") or ""):
+                raise ConfigError(
+                    f"Account-{account_num} changed while waiting for "
+                    "confirmation; nothing was removed. Run the command again."
+                )
 
-        # Update sequence.json
-        del data["accounts"][account_num]
-        data["sequence"] = [n for n in data["sequence"] if n != int(account_num)]
-        data["lastUpdated"] = get_timestamp()
+            # Remove backup files
+            self._delete_account_files(account_num, email)
 
-        self._write_json(self.sequence_file, data)
+            # Update sequence.json
+            del data["accounts"][account_num]
+            data["sequence"] = [
+                n for n in data.get("sequence", []) if n != int(account_num)
+            ]
+            data["lastUpdated"] = get_timestamp()
+
+            self._write_json(self.sequence_file, data)
         self._logger.info(f"Removed account {account_num}: {email}")
         print(f"{accent('Removed')} Account-{account_num} ({email})")
 
@@ -5511,6 +5677,19 @@ class ClaudeAccountSwitcher:
                     and oauth.credential_fingerprint(live)
                     == oauth.credential_fingerprint(creds)
                 ):
+                    return
+                # The backup re-read under the lock: a gate that refreshed
+                # this slot while it was idle (and the live login stayed
+                # on the predecessor, still server-valid for its access
+                # token) left the newer generation there. Never write the
+                # older one over it.
+                if self._live_older_than_backup(
+                    live, self._read_account_credentials(account_num, email)
+                ):
+                    self._logger.info(
+                        "Account %s's live login is older than its stored "
+                        "backup; resync skipped.", account_num,
+                    )
                     return
                 self._write_account_credentials(account_num, email, live)
                 self._logger.info(
@@ -7125,6 +7304,7 @@ class ClaudeAccountSwitcher:
         trigger: str = MANUAL_TRIGGER,
         on_switch_command: object = _HOOK_FROM_SETTINGS,
         hold: bool = True,
+        expected_from: str | None = None,
     ) -> dict | None:
         """Switch to specific account.
 
@@ -7136,6 +7316,14 @@ class ClaudeAccountSwitcher:
         ``force`` activates the target's stored credentials directly, skipping
         both the already-active no-op guard and the backup-current step —
         the recovery path for a live login gone stale (e.g. after --import).
+
+        ``expected_from`` (a slot number, for the auto engine) switches only
+        while that slot is the live active account, checked under the account
+        lock. Otherwise nothing changes and the result is a no-op with
+        ``switched: False`` and ``reason: "active-changed"``, ``from``/``to``
+        naming the account found active (None when no login is live); human
+        mode prints the reason and returns None. None (the default) keeps the
+        ordinary behaviour.
         """
         if not self.sequence_file.exists():
             raise ConfigError("No accounts are managed yet")
@@ -7229,15 +7417,27 @@ class ClaudeAccountSwitcher:
                         message=f"Already on Account-{target_account} ({email})",
                     )
 
-        op = self._perform_switch(
-            target_account,
-            emit_output=not json_output,
-            force_activate=force,
-            provenance=provenance,
-            trigger=trigger,
-            on_switch_command=on_switch_command,
-            hold=hold,
-        )
+        try:
+            op = self._perform_switch(
+                target_account,
+                emit_output=not json_output,
+                force_activate=force,
+                provenance=provenance,
+                trigger=trigger,
+                on_switch_command=on_switch_command,
+                hold=hold,
+                expected_from=expected_from,
+            )
+        except ActiveAccountChanged as changed:
+            if not json_output:
+                print(dimmed(str(changed)))
+                return None
+            return self._switch_noop(
+                strategy="direct",
+                reason="active-changed",
+                to_ref=changed.actual_ref,
+                message=str(changed),
+            )
         result = self._switch_result_from_op(op, "direct") if json_output else None
         # A forced self-activation really rewrote the live credentials from the
         # stored backup — "already-active" would misdescribe that mutation.
@@ -7944,6 +8144,7 @@ class ClaudeAccountSwitcher:
         trigger: str = MANUAL_TRIGGER,
         on_switch_command: object = _HOOK_FROM_SETTINGS,
         hold: bool = True,
+        expected_from: str | None = None,
     ) -> dict:
         """The one switch path every surface goes through (CLI, TUI,
         menubar, the auto engine). After a real switch — the live identity
@@ -7953,9 +8154,15 @@ class ClaudeAccountSwitcher:
         says otherwise). The engine passes its own settings snapshot's
         command; everyone else reads settings.json. Neither step can fail
         the switch: a hook that cannot start becomes a warning.
+
+        ``expected_from`` (a slot number) makes the switch conditional: when
+        the live active account is not that slot, ``ActiveAccountChanged``
+        is raised under the account lock and nothing is written, recorded or
+        run. None (the default) switches from whatever is active.
         """
         op = self._perform_switch_inner(
-            target_account, emit_output, force_activate, provenance
+            target_account, emit_output, force_activate, provenance,
+            expected_from=expected_from,
         )
         if op.get("from") != op.get("to"):
             self._after_switch(op, trigger, on_switch_command, emit_output, hold)
@@ -8002,6 +8209,8 @@ class ClaudeAccountSwitcher:
         emit_output: bool = True,
         force_activate: bool = False,
         provenance: dict | None = None,
+        *,
+        expected_from: str | None = None,
     ) -> dict:
         """Perform the actual account switch with transaction support.
 
@@ -8019,6 +8228,11 @@ class ClaudeAccountSwitcher:
 
         The post-switch display runs after the lock releases so that persist
         callbacks inside list_accounts() can re-acquire it.
+
+        ``expected_from``: see ``_perform_switch``. The target's consume lock
+        is held from before the account lock to the end of the mutation, so
+        a background refresh of the target finishes (and persists its
+        successor) before the switch reads the target's stored login.
         """
         from claude_swap.session import scan_live_sessions
 
@@ -8118,8 +8332,15 @@ class ClaudeAccountSwitcher:
         # (backup captures the rotated token) or re-checks after it and aborts.
         # ~/.claude.json.lock likewise keeps the oauthAccount splice from
         # interleaving with Claude Code's own config writes. Everything under
-        # here is local I/O — no network while locks are held.
-        with FileLock(self.lock_file), claude_credentials_lock(), claude_config_lock():
+        # here is local I/O — no network while locks are held. The target's
+        # consume lock comes first, in the gate's order (consume -> account
+        # lock): see ``_hold_consume_locks``.
+        with (
+            self._hold_consume_locks([target_account]),
+            FileLock(self.lock_file),
+            claude_credentials_lock(),
+            claude_config_lock(),
+        ):
             data = self._get_sequence_data()
             active_account = data.get("activeAccountNumber")
             current_account = str(active_account) if active_account is not None else None
@@ -8130,6 +8351,22 @@ class ClaudeAccountSwitcher:
                 current_email, current_org_uuid = current_identity
                 current_account = self._find_account_slot(
                     data, current_email, current_org_uuid
+                )
+            if expected_from is not None and current_account != str(
+                expected_from
+            ):
+                # Decided for another active account (a manual switch, or
+                # another engine, landed since): nothing here is written.
+                if current_identity is None:
+                    actual_ref = None
+                elif current_account is None:
+                    actual_ref = account_ref(None, current_identity[0])
+                else:
+                    actual_ref = account_ref(
+                        int(current_account), current_identity[0]
+                    )
+                raise ActiveAccountChanged(
+                    str(expected_from), current_account, actual_ref
                 )
 
             config_path = self._get_claude_config_path()
@@ -8516,6 +8753,40 @@ class ClaudeAccountSwitcher:
                         warning(msg)
                     else:
                         warnings_out.append(msg)
+                elif kind in (
+                    "unresolved", "own-rotated"
+                ) and self._live_older_than_backup(
+                    original_creds,
+                    self._read_account_credentials(
+                        current_account, current_email
+                    ),
+                ):
+                    # A different lineage whose access token was issued
+                    # BEFORE the stored backup's: the backup is the newer
+                    # generation (the gate refreshed it while this login
+                    # stayed live, or it was re-added since), and the live
+                    # bytes are its spent predecessor. Writing them back
+                    # would replace the slot's working refresh token with a
+                    # dead one. Keep the backup; the live bytes go to a
+                    # safety copy rather than nowhere (it raises on failure,
+                    # aborting before the live store is overwritten).
+                    self._store._write_unclaimed_credential(
+                        original_creds,
+                        {
+                            "reason": "older-than-backup",
+                            "configSlot": current_account,
+                            "fingerprint": oauth.credential_fingerprint(
+                                original_creds
+                            ),
+                        },
+                    )
+                    self._write_account_config(
+                        current_account, current_email, original_config
+                    )
+                    self._logger.info(
+                        f"Backed up account {current_account} (config only; "
+                        "the live login is older than the stored backup)"
+                    )
                 elif kind == "unresolved":
                     # Ownership could not be established (offline, endpoint
                     # failure, malformed response, non-OAuth blob) and no

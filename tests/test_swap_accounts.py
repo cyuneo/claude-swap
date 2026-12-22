@@ -527,7 +527,10 @@ class TestSwapAccounts:
         monkeypatch.setattr("claude_swap.switcher.FileLock", SpyLock)
         switcher.swap_accounts("1", "2")
 
-        assert entered == [switcher.lock_file]
+        # Both slots' consume locks first (a refresh in flight finishes
+        # before the swap), then the account lock, once.
+        consume = [switcher.credentials_dir / f".consume-{n}.lock" for n in ("1", "2")]
+        assert entered == consume + [switcher.lock_file]
 
     def test_swap_moves_session_profiles(
         self, temp_home: Path, sample_sequence_data: dict
